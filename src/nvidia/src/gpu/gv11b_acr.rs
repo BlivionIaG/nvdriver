@@ -609,6 +609,15 @@ pub struct PmuInstBlock {
     pub aperture: SysAperture,
 }
 
+impl PmuInstBlock {
+    fn validate(&self) -> Result<(), Error> {
+        if self.phys & (UCODE_ALIGN as u64 - 1) != 0 {
+            return Err(Error::InvalidBounds);
+        }
+        check_dma(self.phys, UCODE_ALIGN as u64)
+    }
+}
+
 /// Post-halt ACR status registers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AcrStatus {
@@ -654,10 +663,7 @@ fn reset_pmu<R: RegisterIo, D: FnMut(u32)>(io: &mut R, delay: &mut D) -> Result<
 
 /// `gv11b_pmu_flcn_setup_boot_config`: sysmem FBIF apertures and the instance block.
 fn setup_boot_config<R: RegisterIo>(io: &mut R, inst: &PmuInstBlock) -> Result<(), Error> {
-    if inst.phys & (UCODE_ALIGN as u64 - 1) != 0 {
-        return Err(Error::InvalidBounds);
-    }
-    check_dma(inst.phys, UCODE_ALIGN as u64)?;
+    inst.validate()?;
     let inst_cfg = FBIF_PHYSICAL | inst.aperture.fbif_target();
     let fbif = [
         inst_cfg,
@@ -710,7 +716,10 @@ fn check_hwcfg<R: RegisterIo>(io: &mut R, img: &HsAcrImage) -> Result<(), Error>
     let hwcfg = io.read32(PMU_HWCFG)?;
     let imem = (hwcfg & 0x1ff) * BLOCK;
     let dmem = ((hwcfg >> 9) & 0x1ff) * BLOCK;
-    let need = align(img.non_sec_code_size, BLOCK)? + align(img.app_code_size, BLOCK)?;
+    let need = add(
+        align(img.non_sec_code_size, BLOCK)?,
+        align(img.app_code_size, BLOCK)?,
+    )?;
     if need > imem {
         return Err(Error::ImemTooSmall);
     }
@@ -747,6 +756,7 @@ pub fn run_pmu_hs_acr<R: RegisterIo, D: FnMut(u32)>(
     img: &HsAcrImage,
     inst: &PmuInstBlock,
 ) -> Result<AcrStatus, Error> {
+    inst.validate()?;
     reset_pmu(io, &mut delay)?;
     check_hwcfg(io, img)?;
     setup_boot_config(io, inst)?;

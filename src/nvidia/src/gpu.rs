@@ -643,3 +643,4 @@ pub mod gpu_arch;
 pub mod gv100;
 pub mod gv11b_bringup;
 pub mod gv11b_fw;
+pub mod gv11b_gr;

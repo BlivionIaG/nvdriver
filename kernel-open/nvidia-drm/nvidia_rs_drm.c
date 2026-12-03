@@ -38,6 +38,13 @@ static bool fbdev;
 module_param(fbdev, bool, 0444);
 MODULE_PARM_DESC(fbdev, "Enable DRM fbdev emulation (default 0)");
 
+#define NV_RS_DRM_PLAT_GPU_ID 0xffff0000u
+
+static bool tegra_gv11b;
+module_param(tegra_gv11b, bool, 0444);
+MODULE_PARM_DESC(tegra_gv11b,
+                 "Bind render-only DRM node for Tegra194 GV11B (gpu_id=0xffff0000, disables KMS; default 0)");
+
 /* Exact DRM_IOCTL_NVIDIA_* command numbers & UAPI structs (580.178.04 nvidia-drm-ioctl.h). */
 #define DRM_NVIDIA_GET_CRTC_CRC32                   0x00
 #define DRM_NVIDIA_GEM_IMPORT_NVKMS_MEMORY          0x01
@@ -480,6 +487,7 @@ struct nv_rs_drm_slot {
     struct platform_device *pdev;
     struct drm_device *drm_dev;
     u32 gpu_id;
+    bool render_only;
 };
 
 static atomic64_t nv_rs_drm_file_id_gen = ATOMIC64_INIT(1);
@@ -523,15 +531,20 @@ static int nv_rs_drm_get_dev_info(struct drm_device *dev, void *data,
     return 0;
 }
 
+static bool nv_rs_drm_kms_enabled(const struct nv_rs_drm_slot *slot)
+{
+    return modeset && !tegra_gv11b && !(slot && slot->render_only);
+}
+
 static int nv_rs_drm_get_client_capability(struct drm_device *dev, void *data,
                                            struct drm_file *file_priv)
 {
     struct drm_nvidia_get_client_capability_params *params = data;
+    struct nv_rs_drm_slot *slot = dev ? dev->dev_private : NULL;
 
-    (void)dev;
     (void)file_priv;
-    /* Advertise atomic + timeline syncobj capability support. */
-    params->value = modeset ? 1 : 0;
+    /* Advertise atomic + timeline syncobj capability support when KMS is active. */
+    params->value = nv_rs_drm_kms_enabled(slot) ? 1 : 0;
     return 0;
 }
 
@@ -848,7 +861,7 @@ static void nv_rs_drm_cleanup_slot(struct nv_rs_drm_slot *slot)
 {
     if (slot->drm_dev) {
         drm_dev_unregister(slot->drm_dev);
-        if (modeset)
+        if (nv_rs_drm_kms_enabled(slot))
             drm_mode_config_cleanup(slot->drm_dev);
         drm_dev_put(slot->drm_dev);
         slot->drm_dev = NULL;
@@ -862,22 +875,24 @@ static void nv_rs_drm_cleanup_slot(struct nv_rs_drm_slot *slot)
         slot->pci_dev = NULL;
     }
     slot->gpu_id = 0;
+    slot->render_only = false;
 }
 
 static int nv_rs_drm_register_slot(struct nv_rs_drm_slot *slot, struct device *parent_dev)
 {
     struct drm_device *ddev;
+    bool slot_kms = nv_rs_drm_kms_enabled(slot);
     int ret;
 
     ddev = drm_dev_alloc(&nv_rs_drm_driver, parent_dev);
     if (IS_ERR(ddev))
         return PTR_ERR(ddev);
     ddev->dev_private = slot;
-    if (modeset)
+    if (slot_kms)
         drm_mode_config_init(ddev);
     ret = drm_dev_register(ddev, 0);
     if (ret) {
-        if (modeset)
+        if (slot_kms)
             drm_mode_config_cleanup(ddev);
         drm_dev_put(ddev);
         return ret;
@@ -890,10 +905,11 @@ static int __init nv_rs_drm_init(void)
 {
     struct pci_dev *pdev = NULL;
     unsigned int found_gpus = 0;
+    bool enable_kms = nv_rs_drm_kms_enabled(NULL);
     int last_err = 0;
     int ret;
 
-    if (modeset)
+    if (enable_kms)
         nv_rs_drm_driver.driver_features |= DRIVER_MODESET | DRIVER_ATOMIC;
 
     /* Register a DRM GEM/PRIME render node (/dev/dri/renderD*) for every real
@@ -925,31 +941,40 @@ static int __init nv_rs_drm_init(void)
         nv_rs_drm_slot_count++;
         dev_info(&pdev->dev,
                  "nvidia_rs_drm: registered DRM GEM/PRIME/Syncobj/KMS render node (modeset=%u fbdev=%u gpu_id=0x%x)\n",
-                 modeset ? 1u : 0u, fbdev ? 1u : 0u, slot->gpu_id);
+                 enable_kms ? 1u : 0u, fbdev ? 1u : 0u, slot->gpu_id);
     }
 
     if (nv_rs_drm_slot_count == 0) {
         struct nv_rs_drm_slot *slot = &nv_rs_drm_slots[0];
+        const char *pdev_name = tegra_gv11b ? "nvidia-rs-drm-gv11b" : "nvidia-rs-drm";
 
         if (found_gpus > 0)
             return last_err ? last_err : -ENODEV;
 
-        slot->pdev = platform_device_register_simple("nvidia-rs-drm", -1, NULL, 0);
+        slot->pdev = platform_device_register_simple(pdev_name, -1, NULL, 0);
         if (IS_ERR(slot->pdev)) {
             ret = PTR_ERR(slot->pdev);
             slot->pdev = NULL;
             return ret;
         }
-        slot->gpu_id = 0;
+        slot->render_only = tegra_gv11b;
+        slot->gpu_id = tegra_gv11b ? NV_RS_DRM_PLAT_GPU_ID : 0;
         ret = nv_rs_drm_register_slot(slot, &slot->pdev->dev);
         if (ret) {
             platform_device_unregister(slot->pdev);
             slot->pdev = NULL;
+            slot->render_only = false;
+            slot->gpu_id = 0;
             return ret;
         }
         nv_rs_drm_slot_count = 1;
-        pr_info("nvidia_rs_drm: registered fallback platform DRM GEM/PRIME/Syncobj/KMS node (modeset=%u fbdev=%u)\n",
-                modeset ? 1u : 0u, fbdev ? 1u : 0u);
+        if (slot->render_only) {
+            pr_info("nvidia_rs_drm: registered render-only Tegra194 GV11B DRM node (gpu_id=0x%08x, modeset=0)\n",
+                    slot->gpu_id);
+        } else {
+            pr_info("nvidia_rs_drm: registered fallback platform DRM GEM/PRIME/Syncobj/KMS node (modeset=%u fbdev=%u)\n",
+                    enable_kms ? 1u : 0u, fbdev ? 1u : 0u);
+        }
     }
     return 0;
 }

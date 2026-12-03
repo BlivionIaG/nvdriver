@@ -644,3 +644,4 @@ pub mod gv100;
 pub mod gv11b_acr;
 pub mod gv11b_bringup;
 pub mod gv11b_fw;
+pub mod gv11b_gr;

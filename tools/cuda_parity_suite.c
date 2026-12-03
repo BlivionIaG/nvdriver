@@ -2062,7 +2062,8 @@ int main(int argc, char **argv) {
            "\"global_sym_digest\":\"0x%08x\",\"tex2d_digest\":\"0x%08x\",\"surf3d_digest\":\"0x%08x\",\"graph_mem_digest\":\"0x%08x\","
            "\"graph_child_digest\":\"0x%08x\",\"multi_ctx_digest\":\"0x%08x\",\"nvrtc_digest\":\"0x%08x\",\"cusparse_digest\":\"0x%08x\",\"cusolver_digest\":\"0x%08x\","
            "\"fn_max_threads\":%d,\"fn_num_regs\":%d,\"prio_lo\":%d,\"prio_hi\":%d,\"occ_blocks\":%d,"
-           "\"err_oom\":%d,\"err_inv_attr\":%d,\"err_free0\":%d,",
+           "\"err_oom\":%d,\"err_inv_attr\":%d,\"err_free0\":%d,"
+           "\"concurrent_managed_access\":%d,\"uvm_advise_prefetch_skipped\":%s,\"ipc_unsupported\":%s,",
            memset_ok ? "true" : "false",
            h2d_d2h_ok ? "true" : "false",
            d2d_16m_ok ? "true" : "false",
@@ -2108,7 +2109,10 @@ int main(int argc, char **argv) {
            global_sym_digest, tex2d_digest, surf3d_digest, graph_mem_digest,
            graph_child_digest, multi_ctx_digest, nvrtc_digest, cusparse_digest, cusolver_digest,
            fn_max_threads, fn_num_regs, prio_lo, prio_hi, occ_blocks,
-           err_oom, err_inv_attr, err_free0);
+           err_oom, err_inv_attr, err_free0,
+           concurrent_managed,
+           concurrent_managed ? "false" : "true",
+           ipc_unsupported ? "true" : "false");
     printf("\"kernel_digests\":[\"0x%08x\",\"0x%08x\",\"0x%08x\",\"0x%08x\"]}\n",
            digests[0], digests[1], digests[2], digests[3]);
     return all_ok ? 0 : 1;

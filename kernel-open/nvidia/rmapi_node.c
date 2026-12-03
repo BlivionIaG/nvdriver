@@ -524,6 +524,20 @@ static DEFINE_MUTEX(nv_rs_rmapi_userd_revoke_lock);
 static DEFINE_MUTEX(nv_rs_rmapi_userd_lock);
 static LIST_HEAD(nv_rs_rmapi_userd_files);
 static unsigned long nv_rs_rmapi_userd_last_pgoff;
+struct nv_rs_plat_io_vma {
+    struct kref refcount;
+    struct list_head link;
+    struct file *file;
+    int gpu;
+    unsigned int generation;
+    unsigned long pgoff;
+    u64 io_phys;
+    u64 io_bytes;
+    bool revoked;
+};
+static DEFINE_MUTEX(nv_rs_rmapi_plat_io_lock);
+static LIST_HEAD(nv_rs_rmapi_plat_io_vmas);
+static unsigned long nv_rs_rmapi_plat_io_next_pgoff = 1UL << 20;
 static const struct file_operations nv_rs_rmapi_operations;
 static const struct file_operations nv_rs_rmapi_gpu_operations;
 
@@ -3441,6 +3455,95 @@ static const struct vm_operations_struct nv_rs_rmapi_userd_vm_operations = {
     .fault = nv_rs_rmapi_userd_fault,
 };
 
+static void nv_rs_plat_io_vma_unlink_locked(struct kref *kref)
+{
+    struct nv_rs_plat_io_vma *map = container_of(kref, struct nv_rs_plat_io_vma, refcount);
+
+    list_del_init(&map->link);
+}
+
+static void nv_rs_rmapi_plat_io_vma_open(struct vm_area_struct *vma)
+{
+    struct nv_rs_plat_io_vma *map = vma->vm_private_data;
+
+    if (map)
+        kref_get(&map->refcount);
+}
+
+static void nv_rs_rmapi_plat_io_vma_close(struct vm_area_struct *vma)
+{
+    struct nv_rs_plat_io_vma *map = vma->vm_private_data;
+    int released;
+
+    if (!map)
+        return;
+    mutex_lock(&nv_rs_rmapi_plat_io_lock);
+    released = kref_put(&map->refcount, nv_rs_plat_io_vma_unlink_locked);
+    mutex_unlock(&nv_rs_rmapi_plat_io_lock);
+    if (released)
+        kfree(map);
+}
+
+static vm_fault_t nv_rs_rmapi_plat_io_fault(struct vm_fault *vmf)
+{
+    struct vm_area_struct *vma = vmf->vma;
+    struct nv_rs_plat_io_vma *map = vma->vm_private_data;
+    vm_fault_t result = VM_FAULT_SIGBUS;
+
+    if (!map)
+        return VM_FAULT_SIGBUS;
+    mutex_lock(&nv_rs_rmapi_plat_io_lock);
+    if (!map->revoked && map->gpu >= 0 && map->gpu < NV_RS_RMAPI_MAX_GPUS &&
+        vmf->pgoff >= map->pgoff) {
+        u64 off = (u64)(vmf->pgoff - map->pgoff) << PAGE_SHIFT;
+        unsigned long flags;
+        bool live;
+
+        spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+        live = nv_rs_rmapi_gpu_nodes[map->gpu].live &&
+               nv_rs_rmapi_gpu_nodes[map->gpu].generation == map->generation;
+        spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+        if (live && off < map->io_bytes)
+            result = vmf_insert_pfn_prot(vma, vmf->address,
+                                         (map->io_phys + off) >> PAGE_SHIFT,
+                                         vma->vm_page_prot);
+    }
+    mutex_unlock(&nv_rs_rmapi_plat_io_lock);
+    return result;
+}
+
+static const struct vm_operations_struct nv_rs_rmapi_plat_io_vm_operations = {
+    .open = nv_rs_rmapi_plat_io_vma_open,
+    .close = nv_rs_rmapi_plat_io_vma_close,
+    .fault = nv_rs_rmapi_plat_io_fault,
+};
+
+static void nv_rs_rmapi_revoke_gpu_plat_io(int minor, u32 generation)
+{
+    for (;;) {
+        struct nv_rs_plat_io_vma *map, *target = NULL;
+        struct file *file = NULL;
+        loff_t start = 0, len = 0;
+
+        mutex_lock(&nv_rs_rmapi_plat_io_lock);
+        list_for_each_entry(map, &nv_rs_rmapi_plat_io_vmas, link) {
+            if (!map->revoked && map->gpu == minor && map->generation == generation) {
+                map->revoked = true;
+                file = get_file(map->file);
+                start = (loff_t)map->pgoff << PAGE_SHIFT;
+                len = (loff_t)map->io_bytes;
+                target = map;
+                break;
+            }
+        }
+        mutex_unlock(&nv_rs_rmapi_plat_io_lock);
+        if (!target)
+            break;
+        unmap_mapping_range(file->f_mapping, start, len, 1);
+        fput(file);
+    }
+}
+
 static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
@@ -3514,14 +3617,55 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         else
             vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
         nv_rs_vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
+        if (plat_dev) {
+            struct nv_rs_plat_io_vma *map = kzalloc(sizeof(*map), GFP_KERNEL);
+            bool live = false;
+
+            if (!map) {
+                put_device(plat_dev);
+                return -ENOMEM;
+            }
+            mutex_lock(&nv_rs_rmapi_plat_io_lock);
+            spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+            live = nv_rs_rmapi_gpu_nodes[context->gpu].live &&
+                   nv_rs_rmapi_gpu_nodes[context->gpu].generation == context->generation &&
+                   nv_rs_rmapi_gpu_nodes[context->gpu].is_platform;
+            spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+            if (!live) {
+                mutex_unlock(&nv_rs_rmapi_plat_io_lock);
+                kfree(map);
+                put_device(plat_dev);
+                return -ENODEV;
+            }
+            if (!pages || pages > (MAX_LFS_FILESIZE >> PAGE_SHIFT) ||
+                nv_rs_rmapi_plat_io_next_pgoff > (MAX_LFS_FILESIZE >> PAGE_SHIFT) - pages) {
+                mutex_unlock(&nv_rs_rmapi_plat_io_lock);
+                kfree(map);
+                put_device(plat_dev);
+                return -ENOMEM;
+            }
+            kref_init(&map->refcount);
+            map->file = file;
+            map->gpu = context->gpu;
+            map->generation = context->generation;
+            map->pgoff = nv_rs_rmapi_plat_io_next_pgoff;
+            nv_rs_rmapi_plat_io_next_pgoff += pages;
+            map->io_phys = mapping.io_phys;
+            map->io_bytes = size;
+            list_add_tail(&map->link, &nv_rs_rmapi_plat_io_vmas);
+            mutex_unlock(&nv_rs_rmapi_plat_io_lock);
+            vma->vm_pgoff = map->pgoff;
+            vma->vm_private_data = map;
+            vma->vm_ops = &nv_rs_rmapi_plat_io_vm_operations;
+            put_device(plat_dev);
+            return 0;
+        }
         rc = remap_pfn_range(vma, vma->vm_start, mapping.io_phys >> PAGE_SHIFT,
                              size, vma->vm_page_prot);
         if (pci)
             nv_rs_pci_put(pci);
         if (pdev)
             pci_dev_put(pdev);
-        if (plat_dev)
-            put_device(plat_dev);
         return rc;
     }
     alloc = (struct nv_rs_rmapi_alloc *)mapping.alloc_ptr;
@@ -3952,6 +4096,7 @@ void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)
     mutex_unlock(&nv_rs_rmapi_lock);
     if (minor >= 0) {
         nv_rs_rmapi_revoke_gpu_userd(minor, generation);
+        nv_rs_rmapi_revoke_gpu_plat_io(minor, generation);
         wait_event(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor));
     }
     if (owner)

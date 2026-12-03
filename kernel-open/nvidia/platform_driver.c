@@ -106,6 +106,7 @@ struct device {
     u64 dma_mask;
     bool pm_enabled;
     int pm_usage;
+    void *pm_domain;
     void *mock_inst_cpu;
     dma_addr_t mock_inst_dma;
     int mock_inst_allocs;
@@ -1056,6 +1057,7 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
     g->bar0 = devm_ioremap_resource(dev, res0);
     if (IS_ERR(g->bar0)) {
         err = PTR_ERR(g->bar0);
+        dev_err(dev, "nvidia_rs: GV11B bar0 ioremap failed (%d)\n", err);
         goto fail_alloc;
     }
 
@@ -1066,6 +1068,7 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
         g->bar1 = devm_ioremap_resource(dev, res1);
         if (IS_ERR(g->bar1)) {
             err = PTR_ERR(g->bar1);
+            dev_err(dev, "nvidia_rs: GV11B bar1 ioremap failed (%d)\n", err);
             goto fail_alloc;
         }
     }
@@ -1078,33 +1081,42 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
         g->dma_bits = 32;
     else {
         err = -EIO;
+        dev_err(dev, "nvidia_rs: GV11B dma_set_mask failed (%d)\n", err);
         goto fail_alloc;
     }
 
     g->clk_gpu = devm_clk_get_optional(dev, "gpu");
     if (IS_ERR(g->clk_gpu)) {
         err = PTR_ERR(g->clk_gpu);
+        dev_err(dev, "nvidia_rs: GV11B clk_get gpu failed (%d)\n", err);
         goto fail_alloc;
     }
     g->clk_pwr = devm_clk_get_optional(dev, "pwr");
     if (IS_ERR(g->clk_pwr)) {
         err = PTR_ERR(g->clk_pwr);
+        dev_err(dev, "nvidia_rs: GV11B clk_get pwr failed (%d)\n", err);
         goto fail_alloc;
     }
     g->clk_fuse = devm_clk_get_optional(dev, "fuse");
     if (IS_ERR(g->clk_fuse)) {
         err = PTR_ERR(g->clk_fuse);
+        dev_err(dev, "nvidia_rs: GV11B clk_get fuse failed (%d)\n", err);
         goto fail_alloc;
     }
-    g->rst_gpu = devm_reset_control_get_optional(dev, "gpu");
-    if (IS_ERR(g->rst_gpu)) {
-        err = PTR_ERR(g->rst_gpu);
-        goto fail_alloc;
+    /* Tegra194 BPMP genpd (dev->pm_domain) owns GPU reset via MRQ_PG; direct MRQ_RESET returns -EINVAL. */
+    if (!dev->pm_domain) {
+        g->rst_gpu = devm_reset_control_get_optional(dev, "gpu");
+        if (IS_ERR(g->rst_gpu)) {
+            err = PTR_ERR(g->rst_gpu);
+            dev_err(dev, "nvidia_rs: GV11B reset_get gpu failed (%d)\n", err);
+            goto fail_alloc;
+        }
     }
 
     pm_runtime_enable(dev);
     err = pm_runtime_resume_and_get(dev);
     if (err < 0) {
+        dev_err(dev, "nvidia_rs: GV11B pm_runtime_resume_and_get failed (%d)\n", err);
         pm_runtime_disable(dev);
         goto fail_alloc;
     }
@@ -1112,32 +1124,41 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
 
     if (g->clk_gpu) {
         err = clk_prepare_enable(g->clk_gpu);
-        if (err)
+        if (err) {
+            dev_err(dev, "nvidia_rs: GV11B clk_enable gpu failed (%d)\n", err);
             goto fail_power;
+        }
         g->clk_gpu_on = true;
     }
     if (g->clk_pwr) {
         err = clk_prepare_enable(g->clk_pwr);
-        if (err)
+        if (err) {
+            dev_err(dev, "nvidia_rs: GV11B clk_enable pwr failed (%d)\n", err);
             goto fail_power;
+        }
         g->clk_pwr_on = true;
     }
     if (g->clk_fuse) {
         err = clk_prepare_enable(g->clk_fuse);
-        if (err)
+        if (err) {
+            dev_err(dev, "nvidia_rs: GV11B clk_enable fuse failed (%d)\n", err);
             goto fail_power;
+        }
         g->clk_fuse_on = true;
     }
     if (g->rst_gpu) {
         err = reset_control_deassert(g->rst_gpu);
-        if (err)
+        if (err) {
+            dev_err(dev, "nvidia_rs: GV11B reset_deassert gpu failed (%d)\n", err);
             goto fail_power;
+        }
         g->reset_deasserted = true;
     }
 
     g->irq_stall = platform_get_irq(pdev, 0);
     if (g->irq_stall < 0) {
         err = g->irq_stall;
+        dev_err(dev, "nvidia_rs: GV11B platform_get_irq(0) failed (%d)\n", err);
         goto fail_power;
     }
     g->irq_nonstall = platform_get_irq_optional(pdev, 1);

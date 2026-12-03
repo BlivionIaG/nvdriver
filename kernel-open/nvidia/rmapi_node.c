@@ -4143,6 +4143,7 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         unsigned long size = vma->vm_end - vma->vm_start;
         struct nv_rs_pci *pci = NULL;
         struct pci_dev *pdev = NULL;
+        struct device *plat_dev = NULL;
         unsigned long flags;
         int rc;
         if (!size || size > mapping.io_bytes) {
@@ -4158,9 +4159,12 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
                 pci = nv_rs_gpu_owner_pci_get(nv_rs_rmapi_gpu_nodes[context->gpu].owner);
             else if (nv_rs_rmapi_gpu_nodes[context->gpu].pdev)
                 pdev = pci_dev_get(nv_rs_rmapi_gpu_nodes[context->gpu].pdev);
+            else if (nv_rs_rmapi_gpu_nodes[context->gpu].is_platform &&
+                     nv_rs_rmapi_gpu_nodes[context->gpu].dev)
+                plat_dev = get_device(nv_rs_rmapi_gpu_nodes[context->gpu].dev);
         }
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
-        if (!pci && !pdev)
+        if (!pci && !pdev && !plat_dev)
             return -ENODEV;
         if (!(mapping.protection & 2)) {
             nv_rs_vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
@@ -4196,6 +4200,8 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
             nv_rs_pci_put(pci);
         if (pdev)
             pci_dev_put(pdev);
+        if (plat_dev)
+            put_device(plat_dev);
         return rc;
     }
     alloc = (struct nv_rs_rmapi_alloc *)mapping.alloc_ptr;

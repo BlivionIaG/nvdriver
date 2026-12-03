@@ -29,6 +29,7 @@ extern int nv_rs_drm_validate_gem_alloc_nvkms(u8 modeset_enabled, u16 pad0, u32 
                                               u64 memory_size, u64 *out_aligned_size);
 extern int nv_rs_drm_validate_gem_import_userspace(u64 address, u64 size, u64 page_size,
                                                    u64 *out_pages_count);
+extern u8 nv_rs_drm_effective_modeset(u8 modeset_enabled, u8 tegra_gv11b, u8 render_only);
 
 static bool modeset = true;
 module_param(modeset, bool, 0444);
@@ -533,7 +534,9 @@ static int nv_rs_drm_get_dev_info(struct drm_device *dev, void *data,
 
 static bool nv_rs_drm_kms_enabled(const struct nv_rs_drm_slot *slot)
 {
-    return modeset && !tegra_gv11b && !(slot && slot->render_only);
+    return nv_rs_drm_effective_modeset(modeset ? 1u : 0u,
+                                       tegra_gv11b ? 1u : 0u,
+                                       (slot && slot->render_only) ? 1u : 0u) != 0;
 }
 
 static int nv_rs_drm_get_client_capability(struct drm_device *dev, void *data,

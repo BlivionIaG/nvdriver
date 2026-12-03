@@ -28,9 +28,13 @@ pub const fn platform_gpu_id(index: u32) -> u32 {
     (PLATFORM_GPU_DOMAIN << 16) | (index & 0xffff)
 }
 
-/// Returns whether KMS should be advertised for a DRM slot (`render_only` suppresses KMS).
-pub const fn effective_modeset(requested_modeset: bool, render_only: bool) -> bool {
-    requested_modeset && !render_only
+/// Returns whether KMS should be advertised for a DRM slot (`tegra_gv11b` or `render_only` suppresses KMS).
+pub const fn effective_modeset(
+    requested_modeset: bool,
+    tegra_gv11b: bool,
+    render_only: bool,
+) -> bool {
+    requested_modeset && !tegra_gv11b && !render_only
 }
 
 /// Standard 4 KiB page size used for userspace GEM alignment checks.
@@ -461,9 +465,11 @@ mod tests {
         assert_eq!(platform_gpu_id(0), 0xffff_0000);
         assert_eq!(platform_gpu_id(1), 0xffff_0001);
         assert_eq!(platform_gpu_id(0x1_0002), 0xffff_0002);
-        assert!(effective_modeset(true, false));
-        assert!(!effective_modeset(true, true));
-        assert!(!effective_modeset(false, false));
-        assert!(!effective_modeset(false, true));
+        assert!(effective_modeset(true, false, false));
+        assert!(!effective_modeset(true, true, false));
+        assert!(!effective_modeset(true, false, true));
+        assert!(!effective_modeset(true, true, true));
+        assert!(!effective_modeset(false, false, false));
+        assert!(!effective_modeset(false, false, true));
     }
 }

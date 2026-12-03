@@ -46,6 +46,16 @@ fn acr_file() -> Vec<u8> {
     for (i, b) in f[DATA_OFFSET..].iter_mut().enumerate() {
         *b = (i as u8) | 1;
     }
+    put_words(
+        &mut f,
+        0x120,
+        &[0xdddd_0000, 0xdddd_0001, 0xdddd_0002, 0xdddd_0003],
+    );
+    put_words(
+        &mut f,
+        0x130,
+        &[0x1111_0000, 0x1111_0001, 0x1111_0002, 0x1111_0003],
+    );
     f
 }
 
@@ -165,6 +175,8 @@ fn gv11b_hs_acr_image_parses_l4t_layout() {
     assert_eq!(img.app_code_size, 0x2b00);
     assert_eq!(img.data_off, 0x2c00);
     assert_eq!(img.data_size, 0x1200);
+    assert_eq!(img.sig_dbg_off, 0x120);
+    assert_eq!(img.sig_prod_off, 0x130);
     assert_eq!(img.sig_patch_loc, 0x3d00);
     assert_eq!(img.sig_size, 0x10);
     assert_eq!(img.desc_file_offset(), DATA_OFFSET + OS_DATA);
@@ -461,12 +473,16 @@ const NCOH_INST: PmuInstBlock = PmuInstBlock {
     aperture: SysAperture::SystemNoncoherent,
 };
 
-fn run(m: &mut Mock, inst: &PmuInstBlock) -> (Result<AcrStatus, Error>, u32) {
+fn run_with(m: &mut Mock, image: AcrImage, inst: &PmuInstBlock) -> (Result<AcrStatus, Error>, u32) {
     let f = acr_file();
     let img = parse_hs_acr_image(&f).unwrap();
     let mut delays = 0u32;
-    let r = run_pmu_hs_acr(m, |us| delays += us, &f, &img, inst);
+    let r = run_pmu_hs_acr(m, |us| delays += us, &f, &img, image, inst);
     (r, delays)
+}
+
+fn run(m: &mut Mock, inst: &PmuInstBlock) -> (Result<AcrStatus, Error>, u32) {
+    run_with(m, AcrImage::Prod, inst)
 }
 
 #[test]
@@ -495,6 +511,11 @@ fn gv11b_run_pmu_hs_acr_boot_sequence() {
     assert_eq!(dmem.len(), 0x1200 / 4);
     let f = acr_file();
     assert_eq!(dmem[0], get(&f, DATA_OFFSET + OS_DATA));
+    let slot_word = (0x3d00 - OS_DATA) / 4;
+    assert_eq!(
+        &dmem[slot_word..slot_word + 4],
+        &[0x1111_0000, 0x1111_0001, 0x1111_0002, 0x1111_0003]
+    );
 
     let order = [
         m.index_of(PMU_ENGINE, 0x100),
@@ -526,6 +547,31 @@ fn gv11b_run_pmu_hs_acr_coherent_aperture() {
 }
 
 #[test]
+fn gv11b_hs_acr_signature_patching_prod_and_dbg() {
+    let mut f = acr_file();
+    let img = parse_hs_acr_image(&f).unwrap();
+    patch_hs_signature(&mut f, &img, AcrImage::Dbg).unwrap();
+    let slot = DATA_OFFSET + img.sig_patch_loc as usize;
+    assert_eq!(&f[slot..slot + 16], &f[0x120..0x130]);
+
+    patch_hs_signature(&mut f, &img, AcrImage::Prod).unwrap();
+    assert_eq!(&f[slot..slot + 16], &f[0x130..0x140]);
+    assert_eq!(
+        patch_hs_signature(&mut f[..slot + 8], &img, AcrImage::Prod),
+        Err(Error::Truncated)
+    );
+
+    let mut m = Mock::pmu(0);
+    assert!(run_with(&mut m, AcrImage::Dbg, &NCOH_INST).0.is_ok());
+    let dmem = m.writes_to(PMU_DMEMD);
+    let slot_word = (0x3d00 - OS_DATA) / 4;
+    assert_eq!(
+        &dmem[slot_word..slot_word + 4],
+        &[0xdddd_0000, 0xdddd_0001, 0xdddd_0002, 0xdddd_0003]
+    );
+}
+
+#[test]
 fn gv11b_run_pmu_hs_acr_failures() {
     let mut m = Mock::pmu(0x12);
     m.regs.insert(PMU_MAILBOX1, 0x34);
@@ -544,6 +590,19 @@ fn gv11b_run_pmu_hs_acr_failures() {
         run(&mut m, &NCOH_INST).0,
         Err(Error::AcrFailed(_))
     ));
+
+    for ecc in [0x100u32, 0x200] {
+        let mut m = Mock::pmu(0);
+        m.regs.insert(PMU_ECC_STATUS, ecc);
+        assert!(matches!(
+            run(&mut m, &NCOH_INST).0,
+            Err(Error::AcrFailed(_))
+        ));
+    }
+
+    let mut m = Mock::pmu(0);
+    m.regs.insert(PMU_ECC_STATUS, 0x056);
+    assert_eq!(run(&mut m, &NCOH_INST).0.unwrap().ecc_status, 0x056);
 
     let mut m = Mock::pmu(0);
     m.halt = false;

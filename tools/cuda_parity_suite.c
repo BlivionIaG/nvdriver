@@ -328,7 +328,7 @@ static CUresult select_cuda_device(void *clib, CUdevice *out, const char *select
         char *end = NULL;
         long ord = strtol(selector + 4, &end, 10);
         CUresult (*c_ord)(CUdevice *, int) = dlsym(clib, "cuDeviceGet");
-        if (!c_ord || !end || *end != '\0' || ord < 0 || ord > 1024)
+        if (!c_ord || !end || end == selector + 4 || *end != '\0' || ord < 0 || ord > 1024)
             return 1;
         return c_ord(out, (int)ord);
     }
@@ -615,6 +615,11 @@ int main(int argc, char **argv) {
 
     CUdevice dev = 0;
     CHECK(select_cuda_device(lib, &dev, bdf));
+
+    int is_integrated = 0;
+    int concurrent_managed = 1;
+    (void)cuDeviceGetAttribute(&is_integrated, 18 /* CU_DEVICE_ATTRIBUTE_INTEGRATED */, dev);
+    (void)cuDeviceGetAttribute(&concurrent_managed, 89 /* CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS */, dev);
 
     char name[128] = {0};
     CHECK(cuDeviceGetName(name, sizeof(name), dev));
@@ -1480,8 +1485,10 @@ int main(int argc, char **argv) {
             uvm_managed_ok = (uptr[0] == 2719744u);
             CHECK(cuMemAdvise(d_uvm, 65536, 3 /* CU_MEM_ADVISE_SET_PREFERRED_LOCATION */, dev));
             CHECK(cuMemAdvise(d_uvm, 65536, 5 /* CU_MEM_ADVISE_SET_ACCESSED_BY */, dev));
-            CHECK(cuMemPrefetchAsync(d_uvm, 65536, dev, stream));
-            CHECK(cuStreamSynchronize(stream));
+            if (concurrent_managed) {
+                CHECK(cuMemPrefetchAsync(d_uvm, 65536, dev, stream));
+                CHECK(cuStreamSynchronize(stream));
+            }
             CHECK(cuMemFree(d_uvm));
         } else {
             fprintf(stderr, "uvm_managed_alloc_status=%d\n", ur);
@@ -1676,6 +1683,7 @@ int main(int argc, char **argv) {
     /* 1ac (v17+v18): Concurrent Multi-Process CUDA + CUDA IPC Memory & Event Handles */
     int mp_ipc_ok = 0;
     int ipc_event_ok = 0;
+    int ipc_unsupported = 0;
     if (ipc_pid > 0) {
         CUdeviceptr d_ipc = 0;
         CHECK(cuMemAlloc(&d_ipc, 4096));
@@ -1698,6 +1706,9 @@ int main(int argc, char **argv) {
                     ipc_event_ok = (child_st == 0);
                 }
             }
+        } else if (is_integrated && (ir == 801 || er == 801)) {
+            ipc_unsupported = 1;
+            fprintf(stderr, "cuIpcGetHandle_unsupported_on_integrated_gpu mem=%d ev=%d\n", ir, er);
         } else {
             fprintf(stderr, "cuIpcGetHandle_status mem=%d ev=%d\n", ir, er);
         }
@@ -2024,7 +2035,7 @@ int main(int argc, char **argv) {
                   mp_ok && ptr_attr_ok && event_query_ok &&
                   host_func_ok && host_reg_ok && addr_range_ok && ctx_func_attr_ok && uvm_managed_ok &&
                   global_sym_ok && tex2d_ok && surf3d_ok && stream_memop_ok &&
-                  graph_mem_ok && mp_ipc_ok && ipc_event_ok && cufft2d_ok && graph_child_ok && multi_ctx_ok &&
+                  graph_mem_ok && (ipc_unsupported || (mp_ipc_ok && ipc_event_ok)) && cufft2d_ok && graph_child_ok && multi_ctx_ok &&
                   nvrtc_ok && cusparse_ok && cusolver_ok &&
                   ctx_stack_ok && ctx2_ok && primary_ctx_ok);
     printf("{\"passed\":%s,\"driver_version\":%d,\"device_name\":\"%s\",\"uuid\":\"%s\",\"total_mem\":%zu,",

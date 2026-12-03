@@ -258,7 +258,11 @@ fn gv11b_patch_acr_desc_v1_fields() {
     }
     patch_acr_desc_v1(&mut f, &img, 0xf_1234_5000, 0x4600).unwrap();
     let desc = &f[d..d + ACR_DESC_V1_BYTES];
-    assert_eq!(get(desc, 0x210), 1, "wpr_region_id set to WPR1");
+    assert_eq!(
+        get(desc, 0x210),
+        0,
+        "wpr_region_id set to 0 for GV11B HW WPR1"
+    );
     assert_eq!(get(desc, 0x214), 0);
     assert_eq!(get(desc, 0x218), 0xaaaa_aaaa, "mmu_memory_range untouched");
     assert_eq!(get(desc, 0x21c), 1);
@@ -373,7 +377,7 @@ fn gv11b_compose_wpr_blob_layout() {
         (fe.lsb_offset, fe.ucode_off, fe.bl_data_off, fe.flags),
         (0x2600, 0x3000, 0x4500, 0)
     );
-    assert_eq!((fe.app_code_size, fe.app_data_size), (0x1004, 0x204));
+    assert_eq!((fe.app_code_size, fe.app_data_size), (0x1100, 0x300));
 
     // lsb_header_v1: 108-B sig, falcon_id overwritten, zero pad to 192, tail.
     let lsb = &out[0x2600..0x2600 + LSB_HEADER_V1_BYTES];
@@ -386,7 +390,7 @@ fn gv11b_compose_wpr_blob_layout() {
     let tail: Vec<u32> = (0..12).map(|i| get(lsb, 192 + i * 4)).collect();
     assert_eq!(
         tail,
-        [0x3000, 0x1200, 0x300, 0x100, 0x7e00, 0x4500, 0x100, 0x100, 0x1004, 0x1200, 0x204, 0]
+        [0x3000, 0x1200, 0x300, 0x100, 0x7e00, 0x4500, 0x100, 0x100, 0x1100, 0x1200, 0x300, 0]
     );
     assert_eq!(get(&out, 0x100 + 0x48), 3);
     assert_eq!(get(&out, 0x100 + 192 + 44), 8);
@@ -457,12 +461,16 @@ fn gv11b_compose_wpr_blob_rejects_bad_inputs() {
     );
 
     // Real Xavier NETA_img.bin instruction regions are variable-length (not 4B-aligned).
+    // LSB tail rounds to 256B while FECS flcn_bl_dmem_desc rounds to 4B words.
     let mut odd = fw_bytes(2);
     odd.inst.resize(0x1002, 0xc2);
     let f_odd = [ls(LsFalcon::Fecs, 0x7e00, &odd)];
     let odd_blob = compose_wpr_blob(&mut out, &f_odd, &WPR).unwrap();
     assert_eq!(odd_blob.size, 0x2600);
-    assert_eq!(odd_blob.lsb[0].unwrap().app_code_size, 0x1002);
+    let odd_p = odd_blob.lsb[0].unwrap();
+    assert_eq!((odd_p.app_code_size, odd_p.app_data_size), (0x1100, 0x300));
+    assert_eq!(get(&out, odd_p.bl_data_off as usize + 0x30), 0x1004);
+    assert_eq!(get(&out, odd_p.bl_data_off as usize + 0x48), 0x204);
     assert!(out[0x2102..0x2200].iter().all(|b| *b == 0));
 
     let mut bad = fw_bytes(2);

@@ -395,8 +395,8 @@ pub fn patch_hs_signature(file: &mut [u8], img: &HsAcrImage, image: AcrImage) ->
 }
 
 /// Patches the non-WPR blob location into the image's `flcn_acr_desc_v1`
-/// (`acr_sw_gv11b.c:58-105`): one region, `wpr_offset = 0`, zeroed
-/// `region_props` (the ACR reads WPR1 from hardware).
+/// (`acr_sw_gv11b.c:58-105`): `wpr_region_id = 0` (GV11B fetches WPR1 from HW),
+/// `no_regions = 1`, `wpr_offset = 0`, zeroed `region_props`.
 pub fn patch_acr_desc_v1(
     file: &mut [u8],
     img: &HsAcrImage,
@@ -408,7 +408,7 @@ pub fn patch_acr_desc_v1(
     let desc = file
         .get_mut(off..off + ACR_DESC_V1_BYTES)
         .ok_or(Error::Truncated)?;
-    put_u32(desc, DESC_WPR_REGION_ID, 1);
+    put_u32(desc, DESC_WPR_REGION_ID, 0);
     put_u32(desc, DESC_WPR_OFFSET, 0);
     put_u32(desc, DESC_NO_REGIONS, 1);
     zero(&mut desc[DESC_REGION_PROPS..DESC_BLOB_SIZE]);
@@ -472,10 +472,9 @@ fn len32(bytes: &[u8]) -> Result<u32, Error> {
     u32::try_from(bytes.len()).map_err(|_| Error::InvalidBounds)
 }
 
-/// FECS keeps raw resident sizes; GPCCS rounds them to 256 B (`acr_blob_construct.c`).
-fn resident(id: LsFalcon, size: u32) -> Result<u32, Error> {
+fn bl_dma_size(id: LsFalcon, size: u32) -> Result<u32, Error> {
     match id {
-        LsFalcon::Fecs => Ok(size),
+        LsFalcon::Fecs => align(size, 4),
         LsFalcon::Gpccs => align(size, BLOCK),
     }
 }
@@ -504,9 +503,9 @@ fn place(fw: &LsFalconFw<'_>, at: u32) -> Result<(LsbPlacement, u32), Error> {
         bl_data_off,
         bl_data_size,
         app_code_off: bl_code_size,
-        app_code_size: resident(fw.id, len32(fw.inst)?)?,
+        app_code_size: code,
         app_data_off: ucode_size,
-        app_data_size: resident(fw.id, len32(fw.data)?)?,
+        app_data_size: data,
         flags: match fw.id {
             LsFalcon::Fecs => 0,
             LsFalcon::Gpccs => FLAG_FORCE_PRIV_LOAD,
@@ -584,17 +583,25 @@ fn write_image(out: &mut [u8], fw: &LsFalconFw<'_>, p: &LsbPlacement) {
     copy_at(out, p.ucode_off + p.app_data_off, fw.data);
 }
 
-fn write_bl_desc(out: &mut [u8], p: &LsbPlacement, wpr: &Wpr1) {
+fn write_bl_desc(
+    out: &mut [u8],
+    fw: &LsFalconFw<'_>,
+    p: &LsbPlacement,
+    wpr: &Wpr1,
+) -> Result<(), Error> {
     let code = wpr.start + p.ucode_off as u64 + p.app_code_off as u64;
     let data = code + (p.app_data_off - p.app_code_off) as u64;
+    let bl_code_size = bl_dma_size(fw.id, len32(fw.inst)?)?;
+    let bl_data_size = bl_dma_size(fw.id, len32(fw.data)?)?;
     let off = p.bl_data_off as usize;
     put_u32(out, off + 0x20, 0);
     put_u64(out, off + 0x24, code);
     put_u32(out, off + 0x2c, 0);
-    put_u32(out, off + 0x30, p.app_code_size);
+    put_u32(out, off + 0x30, bl_code_size);
     put_u32(out, off + 0x3c, 0);
     put_u64(out, off + 0x40, data);
-    put_u32(out, off + 0x48, p.app_data_size);
+    put_u32(out, off + 0x48, bl_data_size);
+    Ok(())
 }
 
 /// Lays out the non-WPR LS blob into `out` and returns its size. nvgpu orders
@@ -633,7 +640,7 @@ pub fn compose_wpr_blob(
         write_wpr_header(out, slot, fw, &p);
         write_lsb(out, fw, &p);
         write_image(out, fw, &p);
-        write_bl_desc(out, &p, wpr);
+        write_bl_desc(out, fw, &p, wpr)?;
     }
     put_u32(
         out,

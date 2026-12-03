@@ -803,7 +803,7 @@ MODULE_FIRMWARE("gv11b/fecs.bin");
 MODULE_FIRMWARE("gv11b/fecs_sig.bin");
 MODULE_FIRMWARE("gv11b/gpccs.bin");
 MODULE_FIRMWARE("gv11b/gpccs_sig.bin");
-MODULE_FIRMWARE("gv11b/NETA_img.bin");
+MODULE_FIRMWARE("gv11b/NETD_img.bin");
 #endif
 
 static const char *nv_rs_gv11b_fw_path(unsigned int idx)
@@ -818,7 +818,7 @@ static const char *nv_rs_gv11b_fw_path(unsigned int idx)
         "gv11b/fecs_sig.bin",
         "gv11b/gpccs.bin",
         "gv11b/gpccs_sig.bin",
-        "gv11b/NETA_img.bin",
+        "gv11b/NETD_img.bin",
     };
 
     return (idx < NV_RS_GV11B_FW_COUNT) ? paths[idx] : NULL;

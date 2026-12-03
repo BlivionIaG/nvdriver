@@ -3775,7 +3775,37 @@ pub fn ce_all_caps_for_arch(
             }
             status::OK
         }
-        0x150 => ce_all_caps(0, params),
+        0x150 => {
+            clear(params);
+            let mut present = (!mapping.stubbed()) & 0x0f;
+            if present == 0 {
+                present = 0x0f;
+            }
+            for lce in 0..4usize {
+                if (present >> lce) & 1 == 0 {
+                    continue;
+                }
+                let cap: u16 = match lce {
+                    0 | 1 => {
+                        if mapping.grce_shared(lce) {
+                            0x01e3
+                        } else {
+                            0x01e1
+                        }
+                    }
+                    2 => 0x03e4,
+                    _ => 0x03e8,
+                };
+                if 2 * lce + 1 < params.len() {
+                    params[2 * lce] = (cap & 0xff) as u8;
+                    params[2 * lce + 1] = (cap >> 8) as u8;
+                }
+            }
+            if params.len() >= 0x84 {
+                params[0x80] = present as u8;
+            }
+            status::OK
+        }
         _ => ce_all_caps(active_nvlink_mask, params),
     }
 }

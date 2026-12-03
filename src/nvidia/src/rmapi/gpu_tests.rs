@@ -5855,4 +5855,24 @@ fn gv11b_sm72_identity_and_ce_caps_match_xavier() {
         status::OK
     );
     assert_eq!(ce_caps[0x80], 0x0f);
+
+    let mut partial = [0xbadf_1000u32; PCE_COUNT + GRCE_COUNT];
+    partial[0] = 2;
+    partial[1] = 3;
+    let partial_ce = CeMapping::from_registers_for_arch(arch, &partial).unwrap();
+    let mut partial_caps = [0u8; 136];
+    assert_eq!(
+        ce_all_caps_for_arch(arch, 0, &partial_ce, &mut partial_caps),
+        status::OK
+    );
+    assert_eq!(partial_caps[0x80], 0x0c);
+    assert_eq!(&partial_caps[0..4], &[0, 0, 0, 0]);
+    assert_eq!(
+        u16::from_le_bytes([partial_caps[4], partial_caps[5]]),
+        0x03e4
+    );
+    assert_eq!(
+        u16::from_le_bytes([partial_caps[6], partial_caps[7]]),
+        0x03e8
+    );
 }

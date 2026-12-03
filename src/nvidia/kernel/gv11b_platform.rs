@@ -10,7 +10,7 @@ fn valid_opt_out<T>(out: *mut T) -> bool {
 }
 
 unsafe fn byte_slice<'a>(bytes: *const u8, len: usize) -> Option<&'a [u8]> {
-    if bytes.is_null() || len == 0 {
+    if bytes.is_null() || len == 0 || len > isize::MAX as usize {
         return None;
     }
     Some(unsafe { slice::from_raw_parts(bytes, len) })
@@ -224,6 +224,10 @@ mod tests {
             assert_eq!(nv_rs_gv11b_encode_bar2_bind(0x8000_0000, ptr::null_mut()), EINVAL);
             assert_eq!(nv_rs_gv11b_encode_bar2_bind(0x8000_0000, bad), EINVAL);
             assert_eq!(nv_rs_gv11b_validate_acr(acr.as_ptr(), acr.len(), &mut off, bad), EINVAL);
+            assert_eq!(
+                nv_rs_gv11b_validate_acr(acr.as_ptr(), (isize::MAX as usize) + 1, &mut off, &mut img_sz),
+                EINVAL
+            );
             assert_eq!(nv_rs_gv11b_validate_falcon_desc(fecs.as_ptr(), fecs.len(), bad, &mut entry), EINVAL);
             assert_eq!(nv_rs_gv11b_validate_pmu_desc(desc.as_ptr(), desc.len(), 0x400, bad), EINVAL);
             assert_eq!(nv_rs_gv11b_validate_netlist(net.as_ptr(), net.len(), bad), EINVAL);

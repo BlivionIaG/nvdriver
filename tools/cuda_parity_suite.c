@@ -1483,9 +1483,9 @@ int main(int argc, char **argv) {
             }
             /* Expected total: 64 blocks * 256 threads * (avg tid 127.5 + avg cta 31.5 + 7) = 16384 * 166 = 2719744 */
             uvm_managed_ok = (uptr[0] == 2719744u);
-            CHECK(cuMemAdvise(d_uvm, 65536, 3 /* CU_MEM_ADVISE_SET_PREFERRED_LOCATION */, dev));
-            CHECK(cuMemAdvise(d_uvm, 65536, 5 /* CU_MEM_ADVISE_SET_ACCESSED_BY */, dev));
             if (concurrent_managed) {
+                CHECK(cuMemAdvise(d_uvm, 65536, 3 /* CU_MEM_ADVISE_SET_PREFERRED_LOCATION */, dev));
+                CHECK(cuMemAdvise(d_uvm, 65536, 5 /* CU_MEM_ADVISE_SET_ACCESSED_BY */, dev));
                 CHECK(cuMemPrefetchAsync(d_uvm, 65536, dev, stream));
                 CHECK(cuStreamSynchronize(stream));
             }
@@ -1706,7 +1706,7 @@ int main(int argc, char **argv) {
                     ipc_event_ok = (child_st == 0);
                 }
             }
-        } else if (is_integrated && (ir == 801 || er == 801)) {
+        } else if (is_integrated && (ir == 0 || ir == 801) && (er == 0 || er == 801)) {
             ipc_unsupported = 1;
             fprintf(stderr, "cuIpcGetHandle_unsupported_on_integrated_gpu mem=%d ev=%d\n", ir, er);
         } else {

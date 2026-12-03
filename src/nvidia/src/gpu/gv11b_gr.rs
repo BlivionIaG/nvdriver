@@ -39,16 +39,16 @@ pub const FECS_METHOD_PM_SIZE: u32 = 0x25;
 pub const FECS_WATCHDOG_TIMEOUT: u32 = 0x7fff_ffff;
 
 pub const FB_MMU_CTRL: u32 = 0x10_0c80;
-pub const FB_MMU_DEBUG_WR: u32 = 0x10_0cc4;
-pub const FB_MMU_DEBUG_RD: u32 = 0x10_0cc8;
-pub const FB_MMU_DEBUG_CTRL: u32 = 0x10_0ccc;
+pub const FB_MMU_DEBUG_CTRL: u32 = 0x10_0cc4;
+pub const FB_MMU_DEBUG_WR: u32 = 0x10_0cc8;
+pub const FB_MMU_DEBUG_RD: u32 = 0x10_0ccc;
 pub const GPCS_MMU_CTRL: u32 = 0x41_8880;
 pub const GPCS_MMU_CTRL_MASK: u32 = 0xfb00_087f;
 pub const GPCS_MMU_PM_UNIT_MASK: u32 = 0x41_8890;
 pub const GPCS_MMU_PM_REQ_MASK: u32 = 0x41_8894;
-pub const GPCS_MMU_DEBUG_WR: u32 = 0x41_88b0;
-pub const GPCS_MMU_DEBUG_RD: u32 = 0x41_88b4;
-pub const GPCS_MMU_DEBUG_CTRL: u32 = 0x41_88b8;
+pub const GPCS_MMU_DEBUG_CTRL: u32 = 0x41_88b0;
+pub const GPCS_MMU_DEBUG_WR: u32 = 0x41_88b4;
+pub const GPCS_MMU_DEBUG_RD: u32 = 0x41_88b8;
 pub const GPCS_TPCS_SM_TEXIO_CONTROL: u32 = 0x41_9bd8;
 pub const TEXIO_OOR_ADDR_CHECK_MASK: u32 = 0x700;
 pub const TEXIO_OOR_ARM_63_48_MATCH: u32 = 0x100;
@@ -65,7 +65,7 @@ pub const GPCS_TPCS_SMS_HWW_GLOBAL_ESR_REPORT_MASK: u32 = 0x41_9eac;
 /// `gpcs_tpcs` broadcast base; unicast `gpc0_tpcN` = `0x504000 + N * 0x800` + same offset.
 const GPCS_TPCS_BASE: u32 = 0x41_9800;
 
-/// One SM ECC unit: broadcast control register and its scrub-task bits.
+/// One SM ECC unit: broadcast control register and caller-supplied scrub-task bits.
 /// Scrub completes when every task bit reads back 0 on each active TPC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EccScrubUnit {
@@ -73,31 +73,11 @@ pub struct EccScrubUnit {
     pub tasks: u32,
 }
 
-/// `gv11b_gr_init_ecc_scrub_reg`: LRF (qrfdp0..7), L1 data (el1_0/1),
-/// L1 tag (el1_0/1, pixprf, miss_fifo), CBU (warp/barrier sm0/1),
-/// ICACHE (l0/l1 data/predecode).
-pub const GV11B_SM_ECC_SCRUB: [EccScrubUnit; 5] = [
-    EccScrubUnit {
-        control: 0x41_9b54,
-        tasks: 0xff,
-    },
-    EccScrubUnit {
-        control: 0x41_9b68,
-        tasks: 0x3,
-    },
-    EccScrubUnit {
-        control: 0x41_9e20,
-        tasks: 0x33,
-    },
-    EccScrubUnit {
-        control: 0x41_9e34,
-        tasks: 0xf,
-    },
-    EccScrubUnit {
-        control: 0x41_9e48,
-        tasks: 0xf,
-    },
-];
+/// Verified SM ECC broadcast control registers (`gv11b_gr_init_ecc_scrub_reg`):
+/// LRF (`0x419b54`), L1 data (`0x419b68`), L1 tag (`0x419e20`),
+/// CBU (`0x419e34`), ICACHE (`0x419e48`).
+pub const GV11B_SM_ECC_CONTROL_REGS: [u32; 5] =
+    [0x41_9b54, 0x41_9b68, 0x41_9e20, 0x41_9e34, 0x41_9e48];
 
 /// ECC status registers of units with no SW scrub (FECS, GPCCS, GCC L1.5,
 /// GPC MMU L1TLB); read back after the SM scrub for error-count checks.
@@ -219,9 +199,9 @@ fn sync_gpc_mmu<I: Io>(io: &mut I) -> Result<(), NvStatus> {
     copy(io, FB_MMU_CTRL, GPCS_MMU_CTRL, GPCS_MMU_CTRL_MASK)?;
     io.write32(GPCS_MMU_PM_UNIT_MASK, 0);
     io.write32(GPCS_MMU_PM_REQ_MASK, 0);
+    copy(io, FB_MMU_DEBUG_CTRL, GPCS_MMU_DEBUG_CTRL, u32::MAX)?;
     copy(io, FB_MMU_DEBUG_WR, GPCS_MMU_DEBUG_WR, u32::MAX)?;
-    copy(io, FB_MMU_DEBUG_RD, GPCS_MMU_DEBUG_RD, u32::MAX)?;
-    copy(io, FB_MMU_DEBUG_CTRL, GPCS_MMU_DEBUG_CTRL, u32::MAX)
+    copy(io, FB_MMU_DEBUG_RD, GPCS_MMU_DEBUG_RD, u32::MAX)
 }
 
 fn apply_deltas<I: Io>(io: &mut I) -> Result<(), NvStatus> {
@@ -268,25 +248,24 @@ fn scrub_unit<I: Io>(io: &mut I, unit: EccScrubUnit, tpc_mask: u8) -> Result<(),
     Ok(())
 }
 
-fn scrub_sm_ecc<I: Io>(io: &mut I, tpc_mask: u8) -> Result<(), NvStatus> {
-    for unit in GV11B_SM_ECC_SCRUB {
-        scrub_unit(io, unit, tpc_mask)?;
-    }
-    Ok(())
-}
-
 /// `fuse_opt_ecc_en` (`gp10b_fuse_is_opt_ecc_enable`): non-zero = ECC on.
 pub fn gv11b_ecc_enabled<I: Io>(io: &mut I) -> Result<bool, NvStatus> {
     Ok(read(io, FUSE_OPT_ECC_EN)? != 0)
 }
 
-/// Scrubs the SM ECC RAMs of the GPC0 TPCs in `tpc_mask` when the ECC fuse
-/// is set. Returns `Ok(true)` when scrubbed, `Ok(false)` when ECC is off.
-pub fn scrub_gv11b_ecc_if_enabled<I: Io>(io: &mut I, tpc_mask: u8) -> Result<bool, NvStatus> {
+/// Scrubs caller-supplied SM ECC units (`GV11B_SM_ECC_CONTROL_REGS`) across
+/// the active GPC0 TPCs in `tpc_mask` when the ECC fuse is set.
+pub fn scrub_gv11b_ecc_if_enabled<I: Io>(
+    io: &mut I,
+    tpc_mask: u8,
+    units: &[EccScrubUnit],
+) -> Result<bool, NvStatus> {
     if !gv11b_ecc_enabled(io)? {
         return Ok(false);
     }
-    scrub_sm_ecc(io, tpc_mask)?;
+    for &unit in units {
+        scrub_unit(io, unit, tpc_mask)?;
+    }
     Ok(true)
 }
 
@@ -376,7 +355,7 @@ mod tests {
                 }
                 _ => self.set(offset, value),
             }
-            if GV11B_SM_ECC_SCRUB.iter().any(|u| u.control == offset) {
+            if GV11B_SM_ECC_CONTROL_REGS.contains(&offset) {
                 let left = if self.scrub_sticks { value } else { 0 };
                 for tpc in 0..GV11B_TPC_PER_GPC {
                     self.set(gpc0_tpc_reg(offset, tpc), left);
@@ -484,9 +463,9 @@ mod tests {
     fn deltas_program_each_register() {
         let mut gr = FakeGv11b::new()
             .with(FB_MMU_CTRL, 0x7fff_ffff)
+            .with(FB_MMU_DEBUG_CTRL, 0x33)
             .with(FB_MMU_DEBUG_WR, 0x11)
             .with(FB_MMU_DEBUG_RD, 0x22)
-            .with(FB_MMU_DEBUG_CTRL, 0x33)
             .with(GPCS_TPCS_SM_TEXIO_CONTROL, 0x7fff_ffff)
             .with(GPCS_TPCS_RE_SUPPRESS_REG, 0x1800)
             .with(GR_DEBUG_0, 0x0030_03d2)
@@ -495,9 +474,9 @@ mod tests {
         assert_eq!(gr.written(GPCS_MMU_CTRL), [0x7b00_087f]);
         assert_eq!(gr.written(GPCS_MMU_PM_UNIT_MASK), [0]);
         assert_eq!(gr.written(GPCS_MMU_PM_REQ_MASK), [0]);
+        assert_eq!(gr.written(GPCS_MMU_DEBUG_CTRL), [0x33]);
         assert_eq!(gr.written(GPCS_MMU_DEBUG_WR), [0x11]);
         assert_eq!(gr.written(GPCS_MMU_DEBUG_RD), [0x22]);
-        assert_eq!(gr.written(GPCS_MMU_DEBUG_CTRL), [0x33]);
         assert_eq!(gr.written(GPCS_TPCS_SM_TEXIO_CONTROL), [0x7fff_f9ff]);
         assert_eq!(gr.written(GPCS_TPCS_RE_SUPPRESS_REG), [0x1000]);
         assert_eq!(gr.written(GR_DEBUG_0), [0x0030_0bd2]);
@@ -531,42 +510,57 @@ mod tests {
         );
     }
 
+    fn test_ecc_units() -> [EccScrubUnit; 5] {
+        GV11B_SM_ECC_CONTROL_REGS.map(|control| EccScrubUnit {
+            control,
+            tasks: 0x3,
+        })
+    }
+
     #[test]
     fn ecc_scrub_skipped_when_fuse_clear() {
         let mut gr = FakeGv11b::new();
-        assert_eq!(scrub_gv11b_ecc_if_enabled(&mut gr, 0xf), Ok(false));
+        assert_eq!(
+            scrub_gv11b_ecc_if_enabled(&mut gr, 0xf, &test_ecc_units()),
+            Ok(false)
+        );
         assert!(gr.writes.is_empty());
     }
 
     #[test]
     fn ecc_scrub_writes_every_sm_unit_when_fused_on() {
         let mut gr = FakeGv11b::new().with(FUSE_OPT_ECC_EN, 1);
-        assert_eq!(scrub_gv11b_ecc_if_enabled(&mut gr, 0xf), Ok(true));
-        let expect: Vec<(u32, u32)> = GV11B_SM_ECC_SCRUB
-            .iter()
-            .map(|u| (u.control, u.tasks))
-            .collect();
+        let units = test_ecc_units();
+        assert_eq!(scrub_gv11b_ecc_if_enabled(&mut gr, 0xf, &units), Ok(true));
+        let expect: Vec<(u32, u32)> = units.iter().map(|u| (u.control, u.tasks)).collect();
         assert_eq!(gr.writes, expect);
     }
 
     #[test]
     fn ecc_scrub_polls_only_active_tpcs() {
         let mut gr = FakeGv11b::new().with(FUSE_OPT_ECC_EN, 1);
+        let units = test_ecc_units();
         gr.scrub_sticks = true;
         // Every TPC stuck: TPC 0 (the only active one) times out after the first unit.
-        assert_eq!(scrub_gv11b_ecc_if_enabled(&mut gr, 0x1), Err(TIMEOUT));
+        assert_eq!(
+            scrub_gv11b_ecc_if_enabled(&mut gr, 0x1, &units),
+            Err(TIMEOUT)
+        );
         assert_eq!(gr.writes.len(), 1);
         // Empty TPC mask: nothing to poll, all five controls written.
         let mut gr = FakeGv11b::new().with(FUSE_OPT_ECC_EN, 1);
         gr.scrub_sticks = true;
-        assert_eq!(scrub_gv11b_ecc_if_enabled(&mut gr, 0), Ok(true));
-        assert_eq!(gr.writes.len(), GV11B_SM_ECC_SCRUB.len());
+        assert_eq!(scrub_gv11b_ecc_if_enabled(&mut gr, 0, &units), Ok(true));
+        assert_eq!(gr.writes.len(), units.len());
     }
 
     #[test]
     fn ecc_fuse_pri_error_is_reported() {
         let mut gr = FakeGv11b::new().with(FUSE_OPT_ECC_EN, u32::MAX);
-        assert_eq!(scrub_gv11b_ecc_if_enabled(&mut gr, 0xf), Err(TIMEOUT));
+        assert_eq!(
+            scrub_gv11b_ecc_if_enabled(&mut gr, 0xf, &test_ecc_units()),
+            Err(TIMEOUT)
+        );
     }
 
     #[test]

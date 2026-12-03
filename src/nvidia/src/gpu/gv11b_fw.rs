@@ -134,7 +134,10 @@ pub fn validate_fw_bundle(
         return Err(BundleError::SigInvalidLen(Gv11bFwFile::GpccsSig));
     }
     let pmu = parse_pmu_desc(pmu_desc).map_err(BundleError::PmuDesc)?;
-    if pmu_image.len() < pmu.image_size as usize || (pmu_image.len() & 3) != 0 {
+    let Some(min_img) = pmu.required_image_bytes() else {
+        return Err(BundleError::PmuDesc(Error::InvalidBounds));
+    };
+    if pmu_image.len() < min_img || (pmu_image.len() & 3) != 0 {
         return Err(BundleError::PmuImageSize);
     }
     let fecs_hdr = parse_falcon_desc(fecs).map_err(BundleError::Fecs)?;
@@ -251,6 +254,17 @@ pub struct PmuUcodeDesc {
     pub nb_imem_overlays: u32,
     pub nb_dmem_overlays: u32,
     pub compressed: u32,
+}
+
+impl PmuUcodeDesc {
+    /// Minimum required byte length of `gpmu_ucode_image.bin` covering `image_size`,
+    /// the bootloader segment, and the app segment.
+    pub fn required_image_bytes(&self) -> Option<usize> {
+        let bl_end =
+            (self.bootloader_start_offset as usize).checked_add(self.bootloader_size as usize)?;
+        let app_end = (self.app_start_offset as usize).checked_add(self.app_size as usize)?;
+        Some((self.image_size as usize).max(bl_end).max(app_end))
+    }
 }
 
 fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
@@ -650,7 +664,7 @@ mod tests {
         put_u32(&mut pmu_desc, 0x5c, 0x5e00);
         put_u32(&mut pmu_desc, 0x60, 0x200);
         put_u32(&mut pmu_desc, 0x64, 0x400);
-        let pmu_img = [0u8; 0x500];
+        let pmu_img = [0u8; 0x600];
 
         let mut fecs = [0u8; FALCON_CTXSW_DESC_FILE_BYTES];
         put_u32(&mut fecs, 0x04, 0x100);
@@ -710,5 +724,38 @@ mod tests {
             ),
             Err(BundleError::PmuImageSize)
         );
+        assert_eq!(
+            validate_fw_bundle(
+                &acr,
+                &bl,
+                &sig,
+                &pmu_desc,
+                &pmu_img[..0x5fc],
+                &fecs,
+                &sig,
+                &gpccs,
+                &sig,
+                &net,
+            ),
+            Err(BundleError::PmuImageSize)
+        );
+    }
+
+    #[test]
+    fn pmu_desc_rejects_segment_offset_overflow() {
+        let mut pmu_desc = [0u8; PMU_UCODE_DESC_BYTES];
+        put_u32(&mut pmu_desc, 0x00, 0x290);
+        put_u32(&mut pmu_desc, 0x04, 0x400);
+        put_u32(&mut pmu_desc, 0x50, u32::MAX - 0x10);
+        put_u32(&mut pmu_desc, 0x54, 0x100);
+        put_u32(&mut pmu_desc, 0x58, 0x5e00);
+        put_u32(&mut pmu_desc, 0x5c, 0x5e00);
+        put_u32(&mut pmu_desc, 0x60, 0);
+        put_u32(&mut pmu_desc, 0x64, 0x200);
+        assert_eq!(parse_pmu_desc(&pmu_desc), Err(Error::InvalidBounds));
+
+        put_u32(&mut pmu_desc, 0x50, 0);
+        put_u32(&mut pmu_desc, 0x60, u32::MAX - 0x10);
+        assert_eq!(parse_pmu_desc(&pmu_desc), Err(Error::InvalidBounds));
     }
 }

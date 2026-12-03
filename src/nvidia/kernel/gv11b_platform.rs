@@ -5,6 +5,10 @@ use nv_rs_core::{gpu::gv11b_fw, mmu::bar2};
 
 const EINVAL: i32 = -22;
 
+fn valid_opt_out<T>(out: *mut T) -> bool {
+    out.is_null() || out.is_aligned()
+}
+
 unsafe fn byte_slice<'a>(bytes: *const u8, len: usize) -> Option<&'a [u8]> {
     if bytes.is_null() || len == 0 {
         return None;
@@ -19,6 +23,9 @@ pub unsafe extern "C" fn nv_rs_gv11b_validate_acr(
     out_data_offset: *mut u32,
     out_data_size: *mut u32,
 ) -> i32 {
+    if !valid_opt_out(out_data_offset) || !valid_opt_out(out_data_size) {
+        return EINVAL;
+    }
     let Some(data) = (unsafe { byte_slice(bytes, len) }) else {
         return EINVAL;
     };
@@ -41,6 +48,9 @@ pub unsafe extern "C" fn nv_rs_gv11b_validate_falcon_desc(
     out_imem_offset: *mut u32,
     out_entry: *mut u32,
 ) -> i32 {
+    if !valid_opt_out(out_imem_offset) || !valid_opt_out(out_entry) {
+        return EINVAL;
+    }
     let Some(data) = (unsafe { byte_slice(bytes, len) }) else {
         return EINVAL;
     };
@@ -63,13 +73,19 @@ pub unsafe extern "C" fn nv_rs_gv11b_validate_pmu_desc(
     image_len: usize,
     out_image_size: *mut u32,
 ) -> i32 {
+    if !valid_opt_out(out_image_size) {
+        return EINVAL;
+    }
     let Some(data) = (unsafe { byte_slice(bytes, len) }) else {
         return EINVAL;
     };
     let Ok(desc) = gv11b_fw::parse_pmu_desc(data) else {
         return EINVAL;
     };
-    if image_len < desc.image_size as usize || (image_len & 3) != 0 {
+    let Some(min_img) = desc.required_image_bytes() else {
+        return EINVAL;
+    };
+    if image_len < min_img || (image_len & 3) != 0 {
         return EINVAL;
     }
     if !out_image_size.is_null() {
@@ -84,6 +100,9 @@ pub unsafe extern "C" fn nv_rs_gv11b_validate_netlist(
     len: usize,
     out_regions: *mut u32,
 ) -> i32 {
+    if !valid_opt_out(out_regions) {
+        return EINVAL;
+    }
     let Some(data) = (unsafe { byte_slice(bytes, len) }) else {
         return EINVAL;
     };
@@ -98,7 +117,7 @@ pub unsafe extern "C" fn nv_rs_gv11b_validate_netlist(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gv11b_encode_bar2_bind(inst_dma: u64, out_reg: *mut u32) -> i32 {
-    if out_reg.is_null() {
+    if out_reg.is_null() || !out_reg.is_aligned() {
         return EINVAL;
     }
     let Ok(reg) = bar2::encode_gv11b_sysmem_bind(inst_dma) else {
@@ -195,12 +214,19 @@ mod tests {
         }
 
         let mut reg = 0u32;
+        let mut unaligned = [0u8; 8];
         unsafe {
+            let bad = unaligned.as_mut_ptr().add(1).cast::<u32>();
             assert_eq!(nv_rs_gv11b_encode_bar2_bind(0x8000_0000, &mut reg), 0);
             assert_eq!(reg, 0xe008_0000);
             assert_eq!(nv_rs_gv11b_encode_bar2_bind(0, &mut reg), EINVAL);
             assert_eq!(nv_rs_gv11b_encode_bar2_bind(1u64 << 40, &mut reg), EINVAL);
             assert_eq!(nv_rs_gv11b_encode_bar2_bind(0x8000_0000, ptr::null_mut()), EINVAL);
+            assert_eq!(nv_rs_gv11b_encode_bar2_bind(0x8000_0000, bad), EINVAL);
+            assert_eq!(nv_rs_gv11b_validate_acr(acr.as_ptr(), acr.len(), &mut off, bad), EINVAL);
+            assert_eq!(nv_rs_gv11b_validate_falcon_desc(fecs.as_ptr(), fecs.len(), bad, &mut entry), EINVAL);
+            assert_eq!(nv_rs_gv11b_validate_pmu_desc(desc.as_ptr(), desc.len(), 0x400, bad), EINVAL);
+            assert_eq!(nv_rs_gv11b_validate_netlist(net.as_ptr(), net.len(), bad), EINVAL);
         }
     }
 }

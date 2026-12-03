@@ -5791,7 +5791,6 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
 }
 
 #[test]
-<<<<<<< HEAD
 fn gv11b_sm72_identity_and_ce_caps_match_xavier() {
     use crate::rmapi::gpu::{
         ce_all_caps_for_arch, gpu_name_string, gpu_short_name_string, gr_arch_sm_params,

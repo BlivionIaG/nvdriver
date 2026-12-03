@@ -58,7 +58,8 @@ pub const RE_SUPPRESS_VALUE: u32 = 0x1000;
 pub const GR_DEBUG_0: u32 = 0x40_0080;
 pub const SCG_FORCE_SLOW_DRAIN_TPC: u32 = 1 << 11;
 pub const GPCS_TPCS_CTA_SKEW_REG: u32 = 0x41_9c04;
-pub const CTA_SUBPARTITION_SKEW_DISABLE: u32 = 1 << 13;
+pub const CTA_SUBPARTITION_SKEW_MASK: u32 = 1 << 13;
+pub const CTA_SUBPARTITION_SKEW_DISABLE: u32 = 0;
 pub const GPCS_TPCS_SMS_HWW_WARP_ESR_REPORT_MASK: u32 = 0x41_9ea8;
 pub const GPCS_TPCS_SMS_HWW_GLOBAL_ESR_REPORT_MASK: u32 = 0x41_9eac;
 
@@ -219,7 +220,12 @@ fn apply_deltas<I: Io>(io: &mut I) -> Result<(), NvStatus> {
         RE_SUPPRESS_VALUE,
     )?;
     rmw(io, GR_DEBUG_0, 0, SCG_FORCE_SLOW_DRAIN_TPC)?;
-    rmw(io, GPCS_TPCS_CTA_SKEW_REG, 0, CTA_SUBPARTITION_SKEW_DISABLE)?;
+    rmw(
+        io,
+        GPCS_TPCS_CTA_SKEW_REG,
+        CTA_SUBPARTITION_SKEW_MASK,
+        CTA_SUBPARTITION_SKEW_DISABLE,
+    )?;
     io.write32(FECS_HOST_INT_ENABLE, FECS_HOST_INT_ENABLE_VALUE);
     Ok(())
 }
@@ -270,8 +276,12 @@ pub fn scrub_gv11b_ecc_if_enabled<I: Io>(
 }
 
 /// Reads the non-SM ECC status registers (`GV11B_ECC_STATUS` order).
-pub fn read_gv11b_ecc_status<I: Io>(io: &mut I) -> [u32; 8] {
-    GV11B_ECC_STATUS.map(|reg| io.read32(reg))
+pub fn read_gv11b_ecc_status<I: Io>(io: &mut I) -> Result<[u32; 8], NvStatus> {
+    let mut out = [0u32; 8];
+    for (slot, &reg) in out.iter_mut().zip(GV11B_ECC_STATUS.iter()) {
+        *slot = read(io, reg)?;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -469,7 +479,7 @@ mod tests {
             .with(GPCS_TPCS_SM_TEXIO_CONTROL, 0x7fff_ffff)
             .with(GPCS_TPCS_RE_SUPPRESS_REG, 0x1800)
             .with(GR_DEBUG_0, 0x0030_03d2)
-            .with(GPCS_TPCS_CTA_SKEW_REG, 0x1);
+            .with(GPCS_TPCS_CTA_SKEW_REG, CTA_SUBPARTITION_SKEW_MASK | 0x1);
         assert_eq!(apply_gv11b_gr_deltas(&mut gr), NvStatus::OK);
         assert_eq!(gr.written(GPCS_MMU_CTRL), [0x7b00_087f]);
         assert_eq!(gr.written(GPCS_MMU_PM_UNIT_MASK), [0]);
@@ -480,7 +490,7 @@ mod tests {
         assert_eq!(gr.written(GPCS_TPCS_SM_TEXIO_CONTROL), [0x7fff_f9ff]);
         assert_eq!(gr.written(GPCS_TPCS_RE_SUPPRESS_REG), [0x1000]);
         assert_eq!(gr.written(GR_DEBUG_0), [0x0030_0bd2]);
-        assert_eq!(gr.written(GPCS_TPCS_CTA_SKEW_REG), [0x2001]);
+        assert_eq!(gr.written(GPCS_TPCS_CTA_SKEW_REG), [0x1]);
         assert_eq!(gr.written(FECS_HOST_INT_ENABLE), [0x007f_0003]);
     }
 
@@ -566,9 +576,17 @@ mod tests {
     #[test]
     fn ecc_status_readback_follows_table_order() {
         let mut gr = FakeGv11b::new().with(0x40_968c, 7).with(0x50_0314, 9);
-        let st = read_gv11b_ecc_status(&mut gr);
+        let st = read_gv11b_ecc_status(&mut gr).unwrap();
         assert_eq!(st[0], 7);
         assert_eq!(st[7], 9);
         assert!(gr.writes.is_empty());
+    }
+
+    #[test]
+    fn ecc_status_readback_propagates_pri_errors() {
+        let mut gr = FakeGv11b::new().with(0x50_268c, u32::MAX);
+        assert_eq!(read_gv11b_ecc_status(&mut gr), Err(TIMEOUT));
+        let mut gr = FakeGv11b::new().with(0x50_1044, 0xbad0_0001);
+        assert_eq!(read_gv11b_ecc_status(&mut gr), Err(TIMEOUT));
     }
 }

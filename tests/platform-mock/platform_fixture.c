@@ -6,6 +6,13 @@
 #define NV_RS_PLATFORM_HOST_FIXTURE 1
 #include "platform_driver.c"
 
+static void put32(u8 *b, size_t off, u32 v) {
+    b[off] = (u8)(v & 0xffU);
+    b[off + 1] = (u8)((v >> 8) & 0xffU);
+    b[off + 2] = (u8)((v >> 16) & 0xffU);
+    b[off + 3] = (u8)((v >> 24) & 0xffU);
+}
+
 int main(void) {
     static u32 bar0[0x1000 / 4];
     struct platform_device pdev;
@@ -103,6 +110,127 @@ int main(void) {
     assert(nv_rs_mock_rmapi_registered == 0);
     assert(!nv_rs_mock_gpu_in_use);
     assert(c_gpu.enabled == 0 && rst.deasserted == 0 && !pdev.dev.pm_enabled);
+
+    /* PR-C2: GV11B firmware bundle load/rollback, sysmem BAR2 bind, and platform IRQs. */
+    {
+        static u8 acr_buf[24832];
+        static u8 pmu_bl_buf[1280];
+        static u8 sig_buf[108];
+        static u8 pmu_desc_buf[0x290];
+        static u8 pmu_img_buf[0x500];
+        static u8 fecs_buf[528];
+        static u8 gpccs_buf[528];
+        static u8 net_buf[24];
+        static u8 inst_page[4096];
+        static struct firmware fw_objs[NV_RS_GV11B_FW_COUNT];
+        u64 inst_dma = 0;
+        u32 bar2_reg = 0;
+        unsigned int i;
+
+        put32(acr_buf, 0x00, 0x10deU);
+        put32(acr_buf, 0x04, 1U);
+        put32(acr_buf, 0x08, 0x6100U);
+        put32(acr_buf, 0x0c, 0x100U);
+        put32(acr_buf, 0x10, 0x200U);
+        put32(acr_buf, 0x14, 0x5f00U);
+
+        put32(pmu_bl_buf, 0x00, 0x10deU);
+        put32(pmu_bl_buf, 0x04, 1U);
+        put32(pmu_bl_buf, 0x08, 0x500U);
+        put32(pmu_bl_buf, 0x0c, 0x100U);
+        put32(pmu_bl_buf, 0x10, 0x200U);
+        put32(pmu_bl_buf, 0x14, 0x300U);
+
+        put32(pmu_desc_buf, 0x00, 0x290U);
+        put32(pmu_desc_buf, 0x04, 0x400U);
+        put32(pmu_desc_buf, 0x54, 0x100U);
+        put32(pmu_desc_buf, 0x58, 0x5e00U);
+        put32(pmu_desc_buf, 0x5c, 0x5e00U);
+        put32(pmu_desc_buf, 0x64, 0x400U);
+
+        put32(fecs_buf, 0x04, 0x100U);
+        put32(fecs_buf, 0x08, 0x7e00U);
+        put32(fecs_buf, 0x0c, 0x7e00U);
+
+        put32(gpccs_buf, 0x04, 0x100U);
+        put32(gpccs_buf, 0x08, 0x3400U);
+        put32(gpccs_buf, 0x0c, 0x3400U);
+
+        put32(net_buf, 0x04, 1U);
+        put32(net_buf, 0x08, 1U);
+        put32(net_buf, 0x0c, 4U);
+        put32(net_buf, 0x10, 20U);
+
+        fw_objs[0] = (struct firmware){ .size = sizeof(acr_buf), .data = acr_buf };
+        fw_objs[1] = (struct firmware){ .size = sizeof(pmu_bl_buf), .data = pmu_bl_buf };
+        fw_objs[2] = (struct firmware){ .size = sizeof(sig_buf), .data = sig_buf };
+        fw_objs[3] = (struct firmware){ .size = sizeof(pmu_desc_buf), .data = pmu_desc_buf };
+        fw_objs[4] = (struct firmware){ .size = sizeof(pmu_img_buf), .data = pmu_img_buf };
+        fw_objs[5] = (struct firmware){ .size = sizeof(fecs_buf), .data = fecs_buf };
+        fw_objs[6] = (struct firmware){ .size = sizeof(sig_buf), .data = sig_buf };
+        fw_objs[7] = (struct firmware){ .size = sizeof(gpccs_buf), .data = gpccs_buf };
+        fw_objs[8] = (struct firmware){ .size = sizeof(sig_buf), .data = sig_buf };
+        fw_objs[9] = (struct firmware){ .size = sizeof(net_buf), .data = net_buf };
+        for (i = 0; i < NV_RS_GV11B_FW_COUNT; i++)
+            nv_rs_mock_fw_table[i] = &fw_objs[i];
+
+        bar0[0] = 0x15b000a2U;
+        bar0[0xa00 / 4] = 0x15b000a2U;
+        assert(nv_rs_platform_probe(&pdev) == 0);
+        g = (struct nv_rs_platform_gpu *)platform_get_drvdata(&pdev);
+
+        /* Partial request_firmware failure must release earlier blobs (0 held). */
+        nv_rs_mock_fw_fail_idx = 5;
+        assert(nv_rs_platform_load_gv11b_fw(g) == -ENOENT);
+        assert(nv_rs_mock_fw_held == 0);
+        nv_rs_mock_fw_fail_idx = -1;
+
+        /* Validation failure must also release all 10 blobs cleanly. */
+        fw_objs[2].size = 64U;
+        assert(nv_rs_platform_load_gv11b_fw(g) == -EINVAL);
+        assert(nv_rs_mock_fw_held == 0);
+        fw_objs[2].size = sizeof(sig_buf);
+
+        /* Valid bundle loads cleanly and is idempotent. */
+        assert(nv_rs_platform_load_gv11b_fw(g) == 0);
+        assert(nv_rs_mock_fw_held == NV_RS_GV11B_FW_COUNT);
+        assert(nv_rs_platform_load_gv11b_fw(g) == 0);
+        assert(nv_rs_mock_fw_held == NV_RS_GV11B_FW_COUNT);
+
+        /* Sysmem BAR2 bind rejects >= 1ULL << 40 DMA addresses without leaking. */
+        memset(inst_page, 0xaa, sizeof(inst_page));
+        pdev.dev.mock_inst_cpu = inst_page;
+        pdev.dev.mock_inst_dma = (1ULL << 40);
+        assert(nv_rs_platform_alloc_inst_block(g, &inst_dma, &bar2_reg) == -EINVAL);
+        assert(pdev.dev.mock_inst_allocs == pdev.dev.mock_inst_frees);
+
+        /* Valid 40-bit coherent sysmem DMA address succeeds and zeros page. */
+        pdev.dev.mock_inst_dma = 0x123450000ULL;
+        assert(nv_rs_platform_alloc_inst_block(g, &inst_dma, &bar2_reg) == 0);
+        assert(inst_dma == 0x123450000ULL);
+        assert(bar2_reg == (0xc0000000U | (2U << 28) | (u32)(inst_dma >> 12)));
+        assert(inst_page[0] == 0 && inst_page[4095] == 0);
+
+        /* Platform IRQs mask NV_PMC_INTR_EN_CLEAR_{0,1} on fire without XVE EOI. */
+        assert(nv_rs_platform_irq_register(g) == 0);
+        assert(nv_rs_mock_irqs[0].active && nv_rs_mock_irqs[1].active);
+        bar0[NV_RS_PMC_INTR_EN_CLEAR_0 / 4] = 0;
+        bar0[NV_RS_PMC_INTR_EN_CLEAR_1 / 4] = 0;
+        bar0[NV_RS_PMC_INTR_0_OFF / 4] = 0x00000101U;
+        bar0[NV_RS_PMC_INTR_1_OFF / 4] = 0x00000020U;
+        assert(nv_rs_mock_fire_irq(0) == IRQ_HANDLED);
+        assert(nv_rs_mock_fire_irq(1) == IRQ_HANDLED);
+        assert(bar0[NV_RS_PMC_INTR_EN_CLEAR_0 / 4] == 0x00000101U);
+        assert(bar0[NV_RS_PMC_INTR_EN_CLEAR_1 / 4] == 0x00000020U);
+        assert(nv_rs_platform_irq_count(g) == 2UL);
+
+        /* remove() tears down IRQs, instance block, and all firmware blobs cleanly. */
+        nv_rs_platform_remove(&pdev);
+        assert(!nv_rs_mock_gpu_in_use);
+        assert(nv_rs_mock_fw_held == 0);
+        assert(!nv_rs_mock_irqs[0].active && !nv_rs_mock_irqs[1].active);
+        assert(pdev.dev.mock_inst_allocs == pdev.dev.mock_inst_frees);
+    }
 
     nv_rs_platform_driver_unregister();
     assert(nv_rs_mock_plat_registered == 0);

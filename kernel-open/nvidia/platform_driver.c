@@ -30,6 +30,9 @@ typedef uint64_t resource_size_t;
 #ifndef EINVAL
 #define EINVAL 22
 #endif
+#ifndef ENOSPC
+#define ENOSPC 28
+#endif
 #ifndef ERANGE
 #define ERANGE 34
 #endif
@@ -61,6 +64,17 @@ typedef uint64_t resource_size_t;
 #define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
 typedef uint8_t u8;
 typedef uint16_t u16;
+typedef u64 dma_addr_t;
+typedef int irqreturn_t;
+#define IRQ_NONE        0
+#define IRQ_HANDLED     1
+#define IRQ_WAKE_THREAD 2
+#define IRQF_SHARED     0x00000080UL
+typedef irqreturn_t (*irq_handler_t)(int, void *);
+typedef struct { int counter; } atomic_t;
+static inline int atomic_read(const atomic_t *v) { return v->counter; }
+static inline void atomic_set(atomic_t *v, int i) { v->counter = i; }
+static inline void atomic_inc(atomic_t *v) { v->counter++; }
 #include "platform_driver.h"
 #include "rmapi_node.h"
 
@@ -87,7 +101,178 @@ static inline resource_size_t resource_size(const struct resource *r)
 {
     return (r && r->end >= r->start) ? (r->end - r->start + 1) : 0;
 }
-struct device { u64 dma_mask; bool pm_enabled; int pm_usage; };
+struct device {
+    u64 dma_mask;
+    bool pm_enabled;
+    int pm_usage;
+    void *mock_inst_cpu;
+    dma_addr_t mock_inst_dma;
+    int mock_inst_allocs;
+    int mock_inst_frees;
+};
+struct firmware {
+    size_t size;
+    const u8 *data;
+};
+static int nv_rs_mock_fw_fail_idx = -1;
+static int nv_rs_mock_fw_held;
+static const struct firmware *nv_rs_mock_fw_table[NV_RS_GV11B_FW_COUNT];
+static const char *nv_rs_gv11b_fw_path(unsigned int idx);
+static int request_firmware(const struct firmware **fw_out, const char *name, struct device *dev)
+{
+    unsigned int i;
+    (void)dev;
+    if (!fw_out || !name)
+        return -EINVAL;
+    for (i = 0; i < NV_RS_GV11B_FW_COUNT; i++) {
+        const char *expected = nv_rs_gv11b_fw_path(i);
+        if (expected && strcmp(name, expected) == 0) {
+            if ((int)i == nv_rs_mock_fw_fail_idx || !nv_rs_mock_fw_table[i])
+                return -ENOENT;
+            *fw_out = nv_rs_mock_fw_table[i];
+            nv_rs_mock_fw_held++;
+            return 0;
+        }
+    }
+    return -ENOENT;
+}
+static void release_firmware(const struct firmware *fw)
+{
+    if (fw && nv_rs_mock_fw_held > 0)
+        nv_rs_mock_fw_held--;
+}
+static void *dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle, int gfp)
+{
+    (void)gfp;
+    if (!dev || !dma_handle || !dev->mock_inst_cpu || size > NV_RS_GV11B_INST_BLOCK_BYTES)
+        return NULL;
+    *dma_handle = dev->mock_inst_dma;
+    dev->mock_inst_allocs++;
+    return dev->mock_inst_cpu;
+}
+static void dma_free_coherent(struct device *dev, size_t size, void *cpu_addr, dma_addr_t dma_handle)
+{
+    (void)size;
+    (void)dma_handle;
+    if (dev && cpu_addr && dev->mock_inst_frees < dev->mock_inst_allocs)
+        dev->mock_inst_frees++;
+}
+struct nv_rs_mock_irq_slot {
+    bool active;
+    int irq;
+    irq_handler_t top;
+    irq_handler_t thread;
+    void *dev_id;
+};
+static struct nv_rs_mock_irq_slot nv_rs_mock_irqs[2];
+static int request_threaded_irq(unsigned int irq, irq_handler_t handler, irq_handler_t thread_fn,
+                                unsigned long flags, const char *name, void *dev)
+{
+    unsigned int idx;
+    (void)flags;
+    (void)name;
+    for (idx = 0; idx < 2; idx++) {
+        if (!nv_rs_mock_irqs[idx].active) {
+            nv_rs_mock_irqs[idx].active = true;
+            nv_rs_mock_irqs[idx].irq = (int)irq;
+            nv_rs_mock_irqs[idx].top = handler;
+            nv_rs_mock_irqs[idx].thread = thread_fn;
+            nv_rs_mock_irqs[idx].dev_id = dev;
+            return 0;
+        }
+    }
+    return -ENOSPC;
+}
+static void free_irq(unsigned int irq, void *dev_id)
+{
+    unsigned int idx;
+    for (idx = 0; idx < 2; idx++) {
+        if (nv_rs_mock_irqs[idx].active &&
+            nv_rs_mock_irqs[idx].irq == (int)irq &&
+            nv_rs_mock_irqs[idx].dev_id == dev_id) {
+            nv_rs_mock_irqs[idx].active = false;
+            nv_rs_mock_irqs[idx].top = NULL;
+            nv_rs_mock_irqs[idx].thread = NULL;
+            nv_rs_mock_irqs[idx].dev_id = NULL;
+        }
+    }
+}
+static inline int nv_rs_mock_fire_irq(unsigned int idx)
+{
+    irqreturn_t rc;
+    if (idx >= 2 || !nv_rs_mock_irqs[idx].active || !nv_rs_mock_irqs[idx].top)
+        return -ENOENT;
+    rc = nv_rs_mock_irqs[idx].top(nv_rs_mock_irqs[idx].irq, nv_rs_mock_irqs[idx].dev_id);
+    if (rc == IRQ_WAKE_THREAD && nv_rs_mock_irqs[idx].thread)
+        return nv_rs_mock_irqs[idx].thread(nv_rs_mock_irqs[idx].irq, nv_rs_mock_irqs[idx].dev_id);
+    return rc;
+}
+static u32 nv_rs_mock_rd32_le(const u8 *p)
+{
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+static int nv_rs_gv11b_validate_acr(const u8 *b, size_t len, u32 *out_off, u32 *out_sz)
+{
+    u32 bin_sz, hdr_off, d_off, d_sz;
+    if (!b || len < 24 || nv_rs_mock_rd32_le(b) != 0x10deU)
+        return -EINVAL;
+    if (nv_rs_mock_rd32_le(b + 4) != 1U)
+        return -EINVAL;
+    bin_sz = nv_rs_mock_rd32_le(b + 8);
+    hdr_off = nv_rs_mock_rd32_le(b + 12);
+    d_off = nv_rs_mock_rd32_le(b + 16);
+    d_sz = nv_rs_mock_rd32_le(b + 20);
+    if (bin_sz < 24 || bin_sz > len || hdr_off < 24 || hdr_off > d_off || d_sz == 0 || d_off + d_sz > bin_sz)
+        return -EINVAL;
+    if (out_off) *out_off = d_off;
+    if (out_sz) *out_sz = d_sz;
+    return 0;
+}
+static int nv_rs_gv11b_validate_falcon_desc(const u8 *b, size_t len, u32 *out_imem, u32 *out_entry)
+{
+    u32 start, sz, imem, entry;
+    if (!b || len < 528)
+        return -EINVAL;
+    start = nv_rs_mock_rd32_le(b);
+    sz = nv_rs_mock_rd32_le(b + 4);
+    imem = nv_rs_mock_rd32_le(b + 8);
+    entry = nv_rs_mock_rd32_le(b + 12);
+    if (sz == 0 || (sz & 3U) != 0 || 16U + start + sz > len || entry < imem || entry >= imem + sz)
+        return -EINVAL;
+    if (out_imem) *out_imem = imem;
+    if (out_entry) *out_entry = entry;
+    return 0;
+}
+static int nv_rs_gv11b_validate_pmu_desc(const u8 *b, size_t len, size_t img_len, u32 *out_img_sz)
+{
+    u32 d_sz, img_sz;
+    if (!b || len < 0x290)
+        return -EINVAL;
+    d_sz = nv_rs_mock_rd32_le(b);
+    img_sz = nv_rs_mock_rd32_le(b + 4);
+    if (d_sz != 0x290 || img_sz == 0 || img_len < img_sz || (img_len & 3U) != 0)
+        return -EINVAL;
+    if (out_img_sz) *out_img_sz = img_sz;
+    return 0;
+}
+static int nv_rs_gv11b_validate_netlist(const u8 *b, size_t len, u32 *out_regions)
+{
+    u32 regions;
+    if (!b || len < 8 || len > 256U * 1024U)
+        return -EINVAL;
+    regions = nv_rs_mock_rd32_le(b + 4);
+    if (regions == 0 || regions > 64U)
+        return -EINVAL;
+    if (out_regions) *out_regions = regions;
+    return 0;
+}
+static int nv_rs_gv11b_encode_bar2_bind(u64 dma_addr, u32 *out_reg)
+{
+    if (!out_reg || dma_addr == 0 || (dma_addr & 4095ULL) != 0 || (dma_addr >> 40) != 0)
+        return -EINVAL;
+    *out_reg = 0xc0000000U | (2U << 28) | (u32)(dma_addr >> 12);
+    return 0;
+}
 struct clk { int enabled; };
 struct reset_control { int deasserted; };
 struct platform_device {
@@ -258,8 +443,11 @@ void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)
         rel(cookie);
 }
 #else
+#include <linux/atomic.h>
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
+#include <linux/firmware.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
 #include <linux/kernel.h>
@@ -275,11 +463,48 @@ void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)
 #include <linux/version.h>
 #include "platform_driver.h"
 #include "rmapi_node.h"
+
+extern int nv_rs_gv11b_validate_acr(const u8 *bytes, size_t len, u32 *out_data_offset, u32 *out_data_size);
+extern int nv_rs_gv11b_validate_falcon_desc(const u8 *bytes, size_t len, u32 *out_imem_offset, u32 *out_entry);
+extern int nv_rs_gv11b_validate_pmu_desc(const u8 *bytes, size_t len, size_t image_len, u32 *out_image_size);
+extern int nv_rs_gv11b_validate_netlist(const u8 *bytes, size_t len, u32 *out_regions);
+extern int nv_rs_gv11b_encode_bar2_bind(u64 inst_dma, u32 *out_reg);
+
+MODULE_FIRMWARE("gv11b/acr_ucode_prod.bin");
+MODULE_FIRMWARE("gv11b/pmu_bl.bin");
+MODULE_FIRMWARE("gv11b/pmu_sig.bin");
+MODULE_FIRMWARE("gv11b/gpmu_ucode_desc.bin");
+MODULE_FIRMWARE("gv11b/gpmu_ucode_image.bin");
+MODULE_FIRMWARE("gv11b/fecs.bin");
+MODULE_FIRMWARE("gv11b/fecs_sig.bin");
+MODULE_FIRMWARE("gv11b/gpccs.bin");
+MODULE_FIRMWARE("gv11b/gpccs_sig.bin");
+MODULE_FIRMWARE("gv11b/NETA_img.bin");
 #endif
 
-#define NV_RS_PMC_BOOT_0_OFF  0x0U
-#define NV_RS_PMC_BOOT_42_OFF 0xa00U
-#define NV_RS_PLAT_MIN_BAR0   0xa04U
+static const char *nv_rs_gv11b_fw_path(unsigned int idx)
+{
+    static const char *const paths[NV_RS_GV11B_FW_COUNT] = {
+        "gv11b/acr_ucode_prod.bin",
+        "gv11b/pmu_bl.bin",
+        "gv11b/pmu_sig.bin",
+        "gv11b/gpmu_ucode_desc.bin",
+        "gv11b/gpmu_ucode_image.bin",
+        "gv11b/fecs.bin",
+        "gv11b/fecs_sig.bin",
+        "gv11b/gpccs.bin",
+        "gv11b/gpccs_sig.bin",
+        "gv11b/NETA_img.bin",
+    };
+
+    return (idx < NV_RS_GV11B_FW_COUNT) ? paths[idx] : NULL;
+}
+
+#define NV_RS_PMC_BOOT_0_OFF   0x0U
+#define NV_RS_PMC_BOOT_42_OFF  0xa00U
+#define NV_RS_PLAT_MIN_BAR0    0xa04U
+#define NV_RS_GV11B_SIG_BYTES  108U
+#define NV_RS_GV11B_PMU_BL_MAX (64U * 1024U)
 
 static bool tegra_gv11b = false;
 module_param(tegra_gv11b, bool, 0400);
@@ -305,6 +530,14 @@ struct nv_rs_platform_gpu {
     u32 boot0;
     u32 boot42;
     struct mutex access;
+    const struct firmware *fw_blobs[NV_RS_GV11B_FW_COUNT];
+    bool fw_loaded;
+    void *inst_cpu;
+    dma_addr_t inst_dma;
+    u32 bar2_block_reg;
+    bool irq_stall_registered;
+    bool irq_nonstall_registered;
+    atomic_t irq_events;
     bool pm_active;
     bool clk_gpu_on;
     bool clk_pwr_on;
@@ -364,6 +597,10 @@ static void nv_rs_platform_quiesce(struct nv_rs_platform_gpu *g)
         return;
     dev = &g->pdev->dev;
 
+    nv_rs_platform_irq_unregister(g);
+    nv_rs_platform_free_inst_block(g);
+    nv_rs_platform_release_gv11b_fw(g);
+
     if (g->reset_deasserted && g->rst_gpu) {
         reset_control_assert(g->rst_gpu);
         g->reset_deasserted = false;
@@ -385,6 +622,220 @@ static void nv_rs_platform_quiesce(struct nv_rs_platform_gpu *g)
         pm_runtime_disable(dev);
         g->pm_active = false;
     }
+}
+
+void nv_rs_platform_release_gv11b_fw(struct nv_rs_platform_gpu *g)
+{
+    unsigned int i;
+
+    if (!g)
+        return;
+    for (i = 0; i < NV_RS_GV11B_FW_COUNT; i++) {
+        if (g->fw_blobs[i]) {
+            release_firmware(g->fw_blobs[i]);
+            g->fw_blobs[i] = NULL;
+        }
+    }
+    g->fw_loaded = false;
+}
+
+int nv_rs_platform_load_gv11b_fw(struct nv_rs_platform_gpu *g)
+{
+    u32 tmp_a = 0, tmp_b = 0;
+    unsigned int i;
+    int err;
+
+    if (!g || !g->pdev)
+        return -EINVAL;
+    if (nv_rs_platform_is_removed(g))
+        return -ENODEV;
+    if (g->fw_loaded)
+        return 0;
+
+    for (i = 0; i < NV_RS_GV11B_FW_COUNT; i++) {
+        const char *fw_path = nv_rs_gv11b_fw_path(i);
+
+        if (!fw_path) {
+            nv_rs_platform_release_gv11b_fw(g);
+            return -EINVAL;
+        }
+        err = request_firmware(&g->fw_blobs[i], fw_path, &g->pdev->dev);
+        if (err < 0 || !g->fw_blobs[i]) {
+            nv_rs_platform_release_gv11b_fw(g);
+            return err < 0 ? err : -ENOENT;
+        }
+    }
+
+    if (nv_rs_gv11b_validate_acr(g->fw_blobs[0]->data, g->fw_blobs[0]->size,
+                                 &tmp_a, &tmp_b) != 0)
+        goto fail_val;
+    if (g->fw_blobs[1]->size > NV_RS_GV11B_PMU_BL_MAX ||
+        nv_rs_gv11b_validate_acr(g->fw_blobs[1]->data, g->fw_blobs[1]->size,
+                                 &tmp_a, &tmp_b) != 0 ||
+        (tmp_b & 3U) != 0)
+        goto fail_val;
+    if (g->fw_blobs[2]->size != NV_RS_GV11B_SIG_BYTES ||
+        g->fw_blobs[6]->size != NV_RS_GV11B_SIG_BYTES ||
+        g->fw_blobs[8]->size != NV_RS_GV11B_SIG_BYTES)
+        goto fail_val;
+    if (nv_rs_gv11b_validate_pmu_desc(g->fw_blobs[3]->data, g->fw_blobs[3]->size,
+                                      g->fw_blobs[4]->size, &tmp_a) != 0)
+        goto fail_val;
+    if (nv_rs_gv11b_validate_falcon_desc(g->fw_blobs[5]->data, g->fw_blobs[5]->size,
+                                         &tmp_a, &tmp_b) != 0)
+        goto fail_val;
+    if (nv_rs_gv11b_validate_falcon_desc(g->fw_blobs[7]->data, g->fw_blobs[7]->size,
+                                         &tmp_a, &tmp_b) != 0)
+        goto fail_val;
+    if (nv_rs_gv11b_validate_netlist(g->fw_blobs[9]->data, g->fw_blobs[9]->size,
+                                     &tmp_a) != 0)
+        goto fail_val;
+
+    g->fw_loaded = true;
+    return 0;
+
+fail_val:
+    nv_rs_platform_release_gv11b_fw(g);
+    return -EINVAL;
+}
+
+void nv_rs_platform_free_inst_block(struct nv_rs_platform_gpu *g)
+{
+    if (!g || !g->pdev)
+        return;
+    if (g->inst_cpu) {
+        dma_free_coherent(&g->pdev->dev, NV_RS_GV11B_INST_BLOCK_BYTES,
+                          g->inst_cpu, g->inst_dma);
+        g->inst_cpu = NULL;
+    }
+    g->inst_dma = 0;
+    g->bar2_block_reg = 0;
+}
+
+int nv_rs_platform_alloc_inst_block(struct nv_rs_platform_gpu *g, u64 *dma_out, u32 *bar2_reg_out)
+{
+    int err;
+
+    if (!g || !g->pdev)
+        return -EINVAL;
+    if (nv_rs_platform_is_removed(g))
+        return -ENODEV;
+    if (!g->inst_cpu) {
+        void *cpu;
+        dma_addr_t dma = 0;
+        u32 reg = 0;
+
+        cpu = dma_alloc_coherent(&g->pdev->dev, NV_RS_GV11B_INST_BLOCK_BYTES,
+                                 &dma, GFP_KERNEL);
+        if (!cpu)
+            return -ENOMEM;
+        memset(cpu, 0, NV_RS_GV11B_INST_BLOCK_BYTES);
+        err = nv_rs_gv11b_encode_bar2_bind((u64)dma, &reg);
+        if (err < 0) {
+            dma_free_coherent(&g->pdev->dev, NV_RS_GV11B_INST_BLOCK_BYTES, cpu, dma);
+            return err;
+        }
+        g->inst_cpu = cpu;
+        g->inst_dma = dma;
+        g->bar2_block_reg = reg;
+    }
+    if (dma_out)
+        *dma_out = (u64)g->inst_dma;
+    if (bar2_reg_out)
+        *bar2_reg_out = g->bar2_block_reg;
+    return 0;
+}
+
+/* Platform IRQ top-half: reads NV_PMC_INTR_{0,1} and masks EN_CLEAR without touching PCIe XVE. */
+static irqreturn_t nv_rs_platform_irq_top(int irq, void *cookie)
+{
+    struct nv_rs_platform_gpu *g = (struct nv_rs_platform_gpu *)cookie;
+    u32 intr_off, clear_off, pending;
+
+    if (!g || READ_ONCE(g->removed) || !g->bar0)
+        return IRQ_NONE;
+    if (g->bar0_len < NV_RS_PMC_INTR_EN_CLEAR_1 + 4U)
+        return IRQ_NONE;
+    if (irq == g->irq_nonstall && g->irq_nonstall > 0) {
+        intr_off = NV_RS_PMC_INTR_1_OFF;
+        clear_off = NV_RS_PMC_INTR_EN_CLEAR_1;
+    } else {
+        intr_off = NV_RS_PMC_INTR_0_OFF;
+        clear_off = NV_RS_PMC_INTR_EN_CLEAR_0;
+    }
+    pending = readl((const volatile char __iomem *)g->bar0 + intr_off);
+    if (!pending)
+        return IRQ_NONE;
+    writel(pending, (volatile char __iomem *)g->bar0 + clear_off);
+    atomic_inc(&g->irq_events);
+    return IRQ_WAKE_THREAD;
+}
+
+static irqreturn_t nv_rs_platform_irq_thread(int irq, void *cookie)
+{
+    (void)irq;
+    (void)cookie;
+    return IRQ_HANDLED;
+}
+
+void nv_rs_platform_irq_unregister(struct nv_rs_platform_gpu *g)
+{
+    if (!g)
+        return;
+    if (g->bar0 && g->bar0_len >= NV_RS_PMC_INTR_EN_CLEAR_1 + 4U) {
+        writel(0xffffffffU, (volatile char __iomem *)g->bar0 + NV_RS_PMC_INTR_EN_CLEAR_0);
+        writel(0xffffffffU, (volatile char __iomem *)g->bar0 + NV_RS_PMC_INTR_EN_CLEAR_1);
+    }
+    if (g->irq_nonstall_registered && g->irq_nonstall > 0) {
+        free_irq((unsigned int)g->irq_nonstall, g);
+        g->irq_nonstall_registered = false;
+    }
+    if (g->irq_stall_registered && g->irq_stall > 0) {
+        free_irq((unsigned int)g->irq_stall, g);
+        g->irq_stall_registered = false;
+    }
+}
+
+int nv_rs_platform_irq_register(struct nv_rs_platform_gpu *g)
+{
+    int err;
+
+    if (!g || !g->pdev)
+        return -EINVAL;
+    if (nv_rs_platform_is_removed(g))
+        return -ENODEV;
+    if (g->irq_stall <= 0)
+        return -ENXIO;
+    if (!g->irq_stall_registered) {
+        err = request_threaded_irq((unsigned int)g->irq_stall,
+                                   nv_rs_platform_irq_top,
+                                   nv_rs_platform_irq_thread,
+                                   IRQF_SHARED,
+                                   "nvidia_rs_gv11b_stall",
+                                   g);
+        if (err < 0)
+            return err;
+        g->irq_stall_registered = true;
+    }
+    if (g->irq_nonstall > 0 && !g->irq_nonstall_registered) {
+        err = request_threaded_irq((unsigned int)g->irq_nonstall,
+                                   nv_rs_platform_irq_top,
+                                   nv_rs_platform_irq_thread,
+                                   IRQF_SHARED,
+                                   "nvidia_rs_gv11b_nonstall",
+                                   g);
+        if (err < 0) {
+            nv_rs_platform_irq_unregister(g);
+            return err;
+        }
+        g->irq_nonstall_registered = true;
+    }
+    return 0;
+}
+
+unsigned long nv_rs_platform_irq_count(const struct nv_rs_platform_gpu *g)
+{
+    return g ? (unsigned long)atomic_read(&g->irq_events) : 0UL;
 }
 
 bool nv_rs_platform_is_removed(struct nv_rs_platform_gpu *g)

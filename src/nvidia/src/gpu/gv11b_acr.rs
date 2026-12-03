@@ -9,7 +9,7 @@
 //! The ACR runs once on the PMU falcon with no bootloader. It copies a sysmem
 //! blob of `wpr_header_v1[] | lsb_header_v1 | [BL|inst|data] | bl_dmem_desc_v2`
 //! into the firmware-carved WPR1 and boots FECS/GPCCS from it.
-use super::gv11b_bringup::GV11B_DMA_BITS;
+use super::gv11b_bringup::{GV11B_DMA_BITS, GV11B_WPR_ALIGN_BYTES};
 use super::gv11b_fw::{self, read_u32_le, AcrHeader, FalconCtxswDesc};
 use super::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
@@ -172,22 +172,37 @@ pub struct Wpr1 {
     pub end: u64,
 }
 
+/// Reads `FB_MMU_WPR_INFO` retry count until selected index echoes back.
+const WPR_INFO_POLLS: u32 = 16;
+
 impl Wpr1 {
     pub const fn size(&self) -> u64 {
         self.end.saturating_sub(self.start)
     }
 
     fn validate(&self) -> Result<(), Error> {
+        let align_mask = GV11B_WPR_ALIGN_BYTES - 1;
         if self.start >= self.end {
             return Err(Error::InvalidWpr);
         }
-        check_dma(self.start, self.size())
+        check_dma(self.start, self.size())?;
+        if (self.start & align_mask) != 0 || (self.end & align_mask) != 0 {
+            return Err(Error::InvalidWpr);
+        }
+        Ok(())
     }
 }
 
 fn read_wpr_info<R: RegisterIo>(io: &mut R, index: u32) -> Result<u64, Error> {
-    io.write32(FB_MMU_WPR_INFO, index)?;
-    Ok(((io.read32(FB_MMU_WPR_INFO)? & !0xf) as u64) << 8)
+    let want = index & 0xf;
+    for _ in 0..WPR_INFO_POLLS {
+        io.write32(FB_MMU_WPR_INFO, want)?;
+        let val = io.read32(FB_MMU_WPR_INFO)?;
+        if val & 0xf == want {
+            return Ok(((val & !0xf) as u64) << 8);
+        }
+    }
+    Err(Error::InvalidWpr)
 }
 
 /// Reads WPR1 from `0x100cd4` index 2/3 and checks it against the 40-bit DMA window.
@@ -275,9 +290,15 @@ pub fn parse_hs_acr_image(file: &[u8]) -> Result<HsAcrImage, Error> {
     let sig_prod_size = word(file, hs + 0x0c)?;
     let sig_patch_loc = word(file, word(file, hs + 0x10)? as usize)?;
     let sig_index = word(file, word(file, hs + 0x14)? as usize)?;
-    let load = word(file, hs + 0x18)? as usize;
+    let load_off = word(file, hs + 0x18)?;
+    let load = load_off as usize;
     let load_size = word(file, hs + 0x1c)?;
-    if load_size < 0x24 || word(file, load + 0x10)? != 1 {
+    let file_len = bin.bin_size;
+    if load_size < 0x24 {
+        return Err(Error::InvalidBounds);
+    }
+    span(load_off, load_size, file_len)?;
+    if word(file, load + 0x10)? != 1 {
         return Err(Error::InvalidBounds);
     }
     let sig_dbg_off = sig_dbg_off
@@ -286,7 +307,6 @@ pub fn parse_hs_acr_image(file: &[u8]) -> Result<HsAcrImage, Error> {
     let sig_prod_off = sig_prod_off
         .checked_add(sig_index)
         .ok_or(Error::InvalidBounds)?;
-    let file_len = bin.bin_size;
     if sig_size != sig_prod_size {
         return Err(Error::InvalidBounds);
     }
@@ -681,9 +701,14 @@ fn modify<R: RegisterIo>(io: &mut R, reg: u32, clear: u32, set: u32) -> Result<(
     Ok(())
 }
 
+/// Asserts `PMU_ENGINE` reset so an incomplete or timed-out PMU stops DMA.
+fn assert_pmu_reset<R: RegisterIo>(io: &mut R) -> Result<(), Error> {
+    modify(io, PMU_ENGINE, ENGINE_RESET, ENGINE_RESET)
+}
+
 /// `gv11b_pmu_engine_reset`: pulse `0x10a3c0` bit 0, then wait for IMEM/DMEM scrub.
 fn reset_pmu<R: RegisterIo, D: FnMut(u32)>(io: &mut R, delay: &mut D) -> Result<(), Error> {
-    modify(io, PMU_ENGINE, ENGINE_RESET, ENGINE_RESET)?;
+    assert_pmu_reset(io)?;
     delay(RESET_HOLD_US);
     modify(io, PMU_ENGINE, ENGINE_RESET, 0)?;
     if !poll(io, delay, PMU_DMACTL, DMACTL_SCRUBBING, 0, SCRUB_POLLS)? {
@@ -815,6 +840,12 @@ fn load_hs_image<R: RegisterIo>(
 /// (`nvgpu_falcon_hs_ucode_load_bootstrap` + `nvgpu_acr_wait_for_completion`).
 /// `file` must already carry `patch_acr_desc_v1`; `image` selects the prod or
 /// dbg HS signature patched into `sig_patch_loc` during DMEM upload.
+///
+/// Buffer-lifetime contract: `inst` and the WPR sysmem blob referenced by `file`
+/// must remain pinned while the PMU executes. On `Error::HaltTimeout` or a
+/// post-start `poll` I/O error, this asserts `PMU_ENGINE` reset (best-effort)
+/// before returning; if `assert_pmu_reset` itself cannot reach BAR0, callers
+/// must keep buffers pinned until GPU reset or platform quiesce completes.
 pub fn run_pmu_hs_acr<R: RegisterIo, D: FnMut(u32)>(
     io: &mut R,
     mut delay: D,
@@ -832,15 +863,23 @@ pub fn run_pmu_hs_acr<R: RegisterIo, D: FnMut(u32)>(
     io.write32(PMU_DMACTL, 0)?;
     io.write32(PMU_BOOTVEC, 0)?;
     io.write32(PMU_CPUCTL, CPUCTL_STARTCPU)?;
-    if !poll(
+    match poll(
         io,
         &mut delay,
         PMU_CPUCTL,
         CPUCTL_HALTED,
         CPUCTL_HALTED,
         HALT_POLLS,
-    )? {
-        return Err(Error::HaltTimeout);
+    ) {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = assert_pmu_reset(io);
+            return Err(Error::HaltTimeout);
+        }
+        Err(err) => {
+            let _ = assert_pmu_reset(io);
+            return Err(err);
+        }
     }
     let status = AcrStatus {
         mailbox0: io.read32(PMU_MAILBOX0)?,

@@ -1,10 +1,14 @@
 //! Tegra194 `GV11B` (chip 0x15b) privring, sysmem FB and MMU PDB invalidate
 //! sequences, plus the 32-byte MMU fault buffer entry decode.
 //!
-//! Source: nvgpu L4T R36.5 `hw_fb_gv11b.h`, `hw_gmmu_gv11b.h`,
-//! `fb_gm20b_fusa.c`, `fb_gv11b_fusa.c`, `gm20b_priv_ring_enable`, as
-//! summarised in `nouveau-gv11b/analysis/03-mmu-fb-fifo-ce-core.md`.
-//! Not cross-checked against a live GV11B or a closed-driver oracle.
+//! Reference: Tegra194 `GV11B` is absent from the discrete 580.178.04 binary; the
+//! authoritative register and sequence source is NVIDIA L4T R36.5 `nvgpu`
+//! (`hw_fb_gv11b.h`, `hw_gmmu_gv11b.h`, `fb_gm20b_fusa.c`, `fb_gv11b_fusa.c`,
+//! `gm20b_priv_ring_enable`, as summarised in
+//! `nouveau-gv11b/analysis/03-mmu-fb-fifo-ce-core.md`), while `0x100c80` PRI
+//! FIFO space (`0x00ff_0000`) and empty (`0x8000`) polling matches the
+//! 580.178.04-verified `gp106_sec2_tlb.rs` and `legacy_hal.rs` semantics. Not
+//! yet run on live GV11B silicon (`[A]` offline-verified only).
 //!
 //! The polls are bounded by a caller-supplied count; this crate cannot sleep,
 //! so the caller's `RegisterIo` owns any inter-read delay.
@@ -21,7 +25,8 @@ const PRI_RINGMASTER_ENUMERATE_AND_START: u32 = 4;
 
 const FB_NISO_FLUSH_SYSMEM_ADDR: u32 = 0x10_0c10;
 const FB_MMU_CTRL: u32 = 0x10_0c80;
-const FB_MMU_CTRL_PRI_FIFO_EMPTY_FALSE: u32 = 0x8000;
+/// `NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY_TRUE` (bit 15 = 1 when drained; `_FALSE` = 0).
+const FB_MMU_CTRL_PRI_FIFO_EMPTY: u32 = 0x8000;
 const FB_MMU_CTRL_PRI_FIFO_SPACE: u32 = 0x00ff_0000;
 const FB_MMU_CTRL_ATOMIC_MODE_MASK: u32 = 0x0300_0000;
 const FB_MMU_CTRL_SYS_NCOH_ATOMIC: u32 = 0x0800_0000;
@@ -189,13 +194,7 @@ pub fn mmu_invalidate_pdb_sysmem<R: RegisterIo>(
         FB_MMU_INVALIDATE,
         FB_MMU_INVALIDATE_ALL_VA | FB_MMU_INVALIDATE_TRIGGER,
     )?;
-    poll(
-        io,
-        FB_MMU_CTRL,
-        FB_MMU_CTRL_PRI_FIFO_EMPTY_FALSE,
-        false,
-        polls,
-    )
+    poll(io, FB_MMU_CTRL, FB_MMU_CTRL_PRI_FIFO_EMPTY, true, polls)
 }
 
 /// Decodes one `gmmu_fault_buf_entry` (32 bytes, eight words).
@@ -429,8 +428,8 @@ mod tests {
         for aperture in [Aperture::SystemCoherent, Aperture::SystemNoncoherent] {
             let mut io =
                 Mock::new()
-                    .with(FB_MMU_CTRL, 0x0001_0000)
-                    .busy(FB_MMU_CTRL, 0x0001_8000, 2);
+                    .with(FB_MMU_CTRL, 0x0001_8000)
+                    .busy(FB_MMU_CTRL, 0x0001_0000, 2);
             mmu_invalidate_pdb_sysmem(&mut io, 0xff_ffff_f000, aperture, 4).unwrap();
             assert_eq!(
                 io.ops(),
@@ -447,7 +446,7 @@ mod tests {
 
     #[test]
     fn gv11b_invalidate_encodes_low_pdb_and_never_writes_hi() {
-        let mut io = Mock::new().with(FB_MMU_CTRL, 0x0001_0000);
+        let mut io = Mock::new().with(FB_MMU_CTRL, 0x0001_8000);
         mmu_invalidate_pdb_sysmem(&mut io, 0x1_2345_6000, Aperture::SystemCoherent, 1).unwrap();
         assert_eq!(io.ops()[1], Some(Op::W(0x10_0cb8, 0x0123_4562)));
         assert!(io
@@ -467,7 +466,7 @@ mod tests {
         assert_eq!(r, Err(Error::Alignment));
         assert_eq!(io.len, 0);
 
-        let mut io = Mock::new().busy(FB_MMU_CTRL, 0x00ff_8000, u32::MAX);
+        let mut io = Mock::new().busy(FB_MMU_CTRL, 0x00ff_0000, u32::MAX);
         let r = mmu_invalidate_pdb_sysmem(&mut io, 0x1000, Aperture::SystemNoncoherent, 5);
         assert_eq!(r, Err(Error::Timeout));
         assert_eq!(io.len, 8);
@@ -477,8 +476,8 @@ mod tests {
     #[test]
     fn gv11b_invalidate_waits_for_fifo_space_before_any_write() {
         let mut io = Mock::new()
-            .with(FB_MMU_CTRL, 0x0001_0000)
-            .busy(FB_MMU_CTRL, 0xff00_ffff, 2);
+            .with(FB_MMU_CTRL, 0x0001_8000)
+            .busy(FB_MMU_CTRL, 0xff00_7fff, 2);
         mmu_invalidate_pdb_sysmem(&mut io, 0x1000, Aperture::SystemCoherent, 3).unwrap();
         assert_eq!(
             &io.ops()[..4],
@@ -490,7 +489,7 @@ mod tests {
             ]
         );
 
-        let mut io = Mock::new().busy(FB_MMU_CTRL, 0xff00_ffff, u32::MAX);
+        let mut io = Mock::new().busy(FB_MMU_CTRL, 0xff00_7fff, u32::MAX);
         let r = mmu_invalidate_pdb_sysmem(&mut io, 0x1000, Aperture::SystemCoherent, 3);
         assert_eq!(r, Err(Error::Timeout));
         assert_eq!(io.len, 3);
@@ -499,7 +498,7 @@ mod tests {
 
     #[test]
     fn gv11b_invalidate_ignores_other_mmu_ctrl_bits() {
-        let mut io = Mock::new().with(FB_MMU_CTRL, 0x0203_7800);
+        let mut io = Mock::new().with(FB_MMU_CTRL, 0x0203_f800);
         assert_eq!(
             mmu_invalidate_pdb_sysmem(&mut io, 0x1000, Aperture::SystemCoherent, 1),
             Ok(())

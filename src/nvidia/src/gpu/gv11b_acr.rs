@@ -182,7 +182,7 @@ impl Wpr1 {
 
     fn validate(&self) -> Result<(), Error> {
         let align_mask = GV11B_WPR_ALIGN_BYTES - 1;
-        if self.start >= self.end {
+        if self.start == 0 || self.start >= self.end {
             return Err(Error::InvalidWpr);
         }
         check_dma(self.start, self.size())?;

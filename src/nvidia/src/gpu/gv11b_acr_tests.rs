@@ -258,7 +258,7 @@ fn gv11b_patch_acr_desc_v1_fields() {
     }
     patch_acr_desc_v1(&mut f, &img, 0xf_1234_5000, 0x4600).unwrap();
     let desc = &f[d..d + ACR_DESC_V1_BYTES];
-    assert_eq!(get(desc, 0x210), 0xaaaa_aaaa, "wpr_region_id untouched");
+    assert_eq!(get(desc, 0x210), 1, "wpr_region_id set to WPR1");
     assert_eq!(get(desc, 0x214), 0);
     assert_eq!(get(desc, 0x218), 0xaaaa_aaaa, "mmu_memory_range untouched");
     assert_eq!(get(desc, 0x21c), 1);

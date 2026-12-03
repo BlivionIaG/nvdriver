@@ -68,6 +68,7 @@ const RESET_HOLD_US: u32 = 10;
 
 /// `sizeof(struct flcn_acr_desc_v1)`.
 pub const ACR_DESC_V1_BYTES: usize = 0x278;
+const DESC_WPR_REGION_ID: usize = 0x210;
 const DESC_WPR_OFFSET: usize = 0x214;
 const DESC_NO_REGIONS: usize = 0x21c;
 const DESC_REGION_PROPS: usize = 0x220;
@@ -407,6 +408,7 @@ pub fn patch_acr_desc_v1(
     let desc = file
         .get_mut(off..off + ACR_DESC_V1_BYTES)
         .ok_or(Error::Truncated)?;
+    put_u32(desc, DESC_WPR_REGION_ID, 1);
     put_u32(desc, DESC_WPR_OFFSET, 0);
     put_u32(desc, DESC_NO_REGIONS, 1);
     zero(&mut desc[DESC_REGION_PROPS..DESC_BLOB_SIZE]);

@@ -181,7 +181,7 @@ fn gv11b_wpr1_bounds_decode_and_validate() {
     assert_eq!(read_wpr1_bounds(&mut m), Err(Error::InvalidWpr));
 
     let mut m = wpr_mock(0x0000_0002, 0x0000_0003);
-    assert!(read_wpr1_bounds(&mut m).is_ok());
+    assert_eq!(read_wpr1_bounds(&mut m), Err(Error::InvalidWpr));
 
     let mut m = wpr_mock(0x0100_0002, 0xffff_ff03);
     assert_eq!(read_wpr1_bounds(&mut m), Err(Error::DmaOutOfRange));

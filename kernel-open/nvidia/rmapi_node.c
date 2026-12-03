@@ -527,6 +527,7 @@ struct nv_rs_rmapi_gpu_node {
     u8 dma_bits;
     u16 device_id;
     u32 irq;
+    u8 dma_bits;
     bool is_platform;
     atomic_t runtime_start_users;
     atomic_t idle_pstate_mode;
@@ -1036,9 +1037,11 @@ static int nv_rs_proc_gpu_info_show(struct seq_file *m, void *v)
             is_pcie = pci_is_pcie(node->pdev);
             have_pdev = true;
         } else if (node->live && node->is_platform) {
+            u8 dma_bits = (node->dma_bits > 0 && node->dma_bits <= 64) ? node->dma_bits : 47;
+
             did = node->device_id;
             irq = node->irq;
-            dma_mask = DMA_BIT_MASK(47);
+            dma_mask = (dma_bits == 64) ? ~0ULL : ((1ULL << dma_bits) - 1ULL);
             is_pcie = false;
             is_platform = true;
         }
@@ -4433,6 +4436,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->dma_bits = nv_rs_uvm_dma_bits_for_boot0(desc->boot0);
         node->device_id = desc->device;
         node->irq = desc->irq;
+        node->dma_bits = desc->dma_bits;
         node->is_platform = desc->dev && !pdev;
         atomic_set(&node->idle_pstate_mode, 0);
         atomic64_set(&node->idle_pstate_transitions, 0);

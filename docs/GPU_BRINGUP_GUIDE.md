@@ -233,6 +233,18 @@ echo "$BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null
 sudo rmmod nvidia_rs
 ```
 
+### Stage 3c — Jetson AGX Xavier (`Tegra194 GV11B`, Opt-In `tegra_gv11b=1`)
+
+Tegra194 integrated `GV11B` (`17000000.gpu`, `sm_72`, unified sysmem, 40-bit DMA, BPMP `dev->pm_domain` reset ownership, separate `tegra-drm` HDMI scanout) binds only when explicitly opted in so stock `nvgpu`/`gk20a` is never preempted:
+
+| Parameter | Behavior on `17000000.gpu` |
+|---|---|
+| `tegra_gv11b=1 tegra_gv11b_bringup=0` | DT platform probe, BAR0/BAR1 ioremap, BPMP clocks + `pm_runtime`, RMAPI (`/dev/nvidia-rs-rmapi-{ctl,gpu0}`), `nvdriver` hwmon (`gpc_clock_mhz`, `15 W` cap, thermal limits). Pair with `nvidia_rs_drm.ko tegra_gv11b=1` for a render-only DRM node (`gpu_id=0xffff0000`, `modeset=0`) alongside `tegra-drm`. |
+| `tegra_gv11b=1 tegra_gv11b_bringup=1` | Stage 0 + 10-blob `/lib/firmware/gv11b/*.bin` `#![no_std]` validation, 4 KiB 40-bit coherent sysmem BAR2 instance block alloc, and GIC stall/nonstall IRQ registration. |
+| `tegra_gv11b=1 tegra_gv11b_bringup=2` | Stage 1 + live `NV_PBUS_BAR2_BLOCK` (`0x1714`) write & readback. |
+
+Before loading on Xavier, stop any desktop/display user holding `/dev/nvgpu/igpu0/*` and `rmmod nvgpu`; sign `.ko` files with the active kernel key when `sig_enforce=Y`; and reload `nvgpu` + display manager unconditionally in a cleanup trap on exit. Runtime PMU HS ACR + GR/PFIFO CUDA execution for integrated `GV11B` remains in progress.
+
 ### Decoding Common `bringup note` & RM Control Logs
 - `4c470001`..`4c470004`: Legacy Maxwell/Pascal pre-GSP bring-up stage milestones (firmware pack, ACR, FECS golden context size, runtime active).
 - `47520001`..`4752001a`: Volta GV100 GR/engine milestones (`4752001a 00000000` confirms clean teardown).

@@ -67,6 +67,7 @@ struct Mock {
     scrub_stuck: bool,
     mailbox0_after: u32,
     bar0_error: u32,
+    wpr_stale_reads: u32,
 }
 
 impl Mock {
@@ -103,6 +104,10 @@ impl RegisterIo for Mock {
             PMU_MAILBOX0 => self.mailbox0_after,
             PMU_BAR0_ERROR_STATUS => self.bar0_error,
             FB_MMU_WPR_INFO => {
+                if self.wpr_stale_reads > 0 {
+                    self.wpr_stale_reads -= 1;
+                    return Ok(0);
+                }
                 let idx = stored & 0xf;
                 self.regs.get(&(0xdead_0000 | idx)).copied().unwrap_or(0)
             }
@@ -148,20 +153,37 @@ fn wpr_mock(lo: u32, hi: u32) -> Mock {
 
 #[test]
 fn gv11b_wpr1_bounds_decode_and_validate() {
-    let mut m = wpr_mock(0x0200_000a, 0x0203_fe03);
+    let mut m = wpr_mock(0x0200_0002, 0x0203_fe03);
     let wpr = read_wpr1_bounds(&mut m).unwrap();
     assert_eq!(m.writes_to(FB_MMU_WPR_INFO), [2, 3]);
     assert_eq!(wpr.start, 0x2_0000_0000);
     assert_eq!(wpr.end, 0x2_03fe_0000 + 0x2_0000);
     assert_eq!(wpr.size(), 0x400_0000);
 
-    let mut m = wpr_mock(0x0300_0000, 0x0200_0000);
+    // Non-128-KiB-aligned WPR1 start or end (4 KiB-aligned only) must fail.
+    let mut m = wpr_mock(0x0200_0012, 0x0203_fe03);
+    assert_eq!(read_wpr1_bounds(&mut m), Err(Error::InvalidWpr));
+    let mut m = wpr_mock(0x0200_0002, 0x0203_ff13);
     assert_eq!(read_wpr1_bounds(&mut m), Err(Error::InvalidWpr));
 
-    let mut m = wpr_mock(0, 0);
+    // Stale WPR_INFO index echo retries and succeeds once matching index arrives.
+    let mut m = wpr_mock(0x0200_0002, 0x0203_fe03);
+    m.wpr_stale_reads = 2;
+    let wpr = read_wpr1_bounds(&mut m).unwrap();
+    assert_eq!(m.writes_to(FB_MMU_WPR_INFO), [2, 2, 2, 3]);
+    assert_eq!(wpr.start, 0x2_0000_0000);
+
+    // Persistent stale index exhausts retry bound and fails.
+    m.regs.insert(0xdead_0002, 0x0200_0000);
+    assert_eq!(read_wpr1_bounds(&mut m), Err(Error::InvalidWpr));
+
+    let mut m = wpr_mock(0x0300_0002, 0x0200_0003);
+    assert_eq!(read_wpr1_bounds(&mut m), Err(Error::InvalidWpr));
+
+    let mut m = wpr_mock(0x0000_0002, 0x0000_0003);
     assert!(read_wpr1_bounds(&mut m).is_ok());
 
-    let mut m = wpr_mock(0x0100_0000, 0xffff_fff0);
+    let mut m = wpr_mock(0x0100_0002, 0xffff_ff03);
     assert_eq!(read_wpr1_bounds(&mut m), Err(Error::DmaOutOfRange));
 }
 
@@ -197,6 +219,8 @@ fn gv11b_hs_acr_image_rejects_malformed() {
     );
     rejects(|f| put(f, 0x148 + 0x10, 2), Error::InvalidBounds);
     rejects(|f| put(f, 0x11c, 0x20), Error::InvalidBounds);
+    // Oversized declared load_size past bin_size.
+    rejects(|f| put(f, 0x11c, 0x6000), Error::InvalidBounds);
     // patch_loc pointer leaves the file.
     rejects(|f| put(f, 0x110, 0x7000), Error::Truncated);
     // Signature patch outside DMEM image.
@@ -459,7 +483,7 @@ fn gv11b_compose_wpr_blob_rejects_bad_inputs() {
         Err(Error::InvalidWpr)
     );
     let high = Wpr1 {
-        start: (1 << 40) - 0x1000,
+        start: (1 << 40) - 0x2_0000,
         end: (1 << 40) + 0x10_0000,
     };
     assert_eq!(
@@ -609,6 +633,7 @@ fn gv11b_run_pmu_hs_acr_failures() {
     let (r, delays) = run(&mut m, &NCOH_INST);
     assert_eq!(r, Err(Error::HaltTimeout));
     assert_eq!(delays, RESET_HOLD_US + HALT_POLLS * POLL_STEP_US);
+    assert_eq!(m.writes.last(), Some(&(PMU_ENGINE, ENGINE_RESET)));
 
     let mut m = Mock::pmu(0);
     m.scrub_stuck = true;

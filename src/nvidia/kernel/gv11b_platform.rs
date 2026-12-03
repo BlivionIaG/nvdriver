@@ -505,7 +505,7 @@ pub unsafe extern "C" fn nv_rs_gv11b_gr_bringup(
     };
     if ecc_en && do_ecc_scrub != 0 {
         let mask = (tpc_mask & 0xf) as u8;
-        match gv11b_gr::scrub_gv11b_ecc_if_enabled(&mut io, mask, &gv11b_gr::GV11B_SM_ECC_CONTROL_REGS) {
+        match gv11b_gr::scrub_gv11b_ecc_if_enabled(&mut io, mask, &[]) {
             Ok(_) => {}
             Err(st) if st == gr_golden::TIMEOUT => return ETIMEDOUT,
             Err(_) => return if io.last_err < 0 { io.last_err } else { EIO },

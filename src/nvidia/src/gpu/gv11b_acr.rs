@@ -51,6 +51,8 @@ const ENGINE_RESET: u32 = 1;
 const PMU_NEW_INSTBLK: u32 = 0x10_a480;
 const NEW_INSTBLK_VALID: u32 = 1 << 30;
 const PMU_ECC_STATUS: u32 = 0x10_a6b0;
+/// `NV_PPWR_FALCON_ECC_STATUS_UNCORRECTED_ERR_{IMEM,DMEM}` (`hw_pwr_gv11b.h`).
+const PMU_ECC_UNCORRECTED_MASK: u32 = 0x300;
 const PMU_BAR0_ERROR_STATUS: u32 = 0x10_a7b0;
 const PMU_FBIF_TRANSCFG: u32 = 0x10_ae00;
 const FBIF_PHYSICAL: u32 = 1 << 2;
@@ -198,7 +200,8 @@ pub fn read_wpr1_bounds<R: RegisterIo>(io: &mut R) -> Result<Wpr1, Error> {
 }
 
 /// Validated no-BL HS ACR image (`nvfw_hs_header` + `nvfw_hs_load_header`).
-/// Offsets other than `bin` are relative to the image payload at `bin.data_offset`.
+/// Payload offsets other than `bin` and `sig_*_off` are relative to
+/// `bin.data_offset`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HsAcrImage {
     pub bin: AcrHeader,
@@ -208,6 +211,8 @@ pub struct HsAcrImage {
     pub app_code_size: u32,
     pub data_off: u32,
     pub data_size: u32,
+    pub sig_dbg_off: u32,
+    pub sig_prod_off: u32,
     pub sig_patch_loc: u32,
     pub sig_size: u32,
 }
@@ -221,6 +226,20 @@ impl HsAcrImage {
     fn seg<'a>(&self, file: &'a [u8], off: u32, size: u32) -> Option<&'a [u8]> {
         self.payload(file)?
             .get(off as usize..off.checked_add(size)? as usize)
+    }
+
+    /// File offset of the selected (`Prod` or `Dbg`) HS signature.
+    pub const fn sig_offset(&self, image: AcrImage) -> u32 {
+        match image {
+            AcrImage::Prod => self.sig_prod_off,
+            AcrImage::Dbg => self.sig_dbg_off,
+        }
+    }
+
+    /// Returns the selected (`Prod` or `Dbg`) HS signature slice from `file`.
+    pub fn signature<'a>(&self, file: &'a [u8], image: AcrImage) -> Option<&'a [u8]> {
+        let off = self.sig_offset(image) as usize;
+        file.get(off..off.checked_add(self.sig_size as usize)?)
     }
 
     /// File offset of the `flcn_acr_desc_v1` at the start of the DMEM image.
@@ -261,6 +280,18 @@ pub fn parse_hs_acr_image(file: &[u8]) -> Result<HsAcrImage, Error> {
     if load_size < 0x24 || word(file, load + 0x10)? != 1 {
         return Err(Error::InvalidBounds);
     }
+    let sig_dbg_off = sig_dbg_off
+        .checked_add(sig_index)
+        .ok_or(Error::InvalidBounds)?;
+    let sig_prod_off = sig_prod_off
+        .checked_add(sig_index)
+        .ok_or(Error::InvalidBounds)?;
+    let file_len = bin.bin_size;
+    if sig_size != sig_prod_size {
+        return Err(Error::InvalidBounds);
+    }
+    span(sig_dbg_off, sig_size, file_len)?;
+    span(sig_prod_off, sig_size, file_len)?;
     let img = HsAcrImage {
         bin,
         non_sec_code_off: word(file, load)?,
@@ -269,27 +300,11 @@ pub fn parse_hs_acr_image(file: &[u8]) -> Result<HsAcrImage, Error> {
         data_size: word(file, load + 0x0c)?,
         app_code_off: word(file, load + 0x14)?,
         app_code_size: word(file, load + 0x18)?,
+        sig_dbg_off,
+        sig_prod_off,
         sig_patch_loc,
         sig_size,
     };
-    let file_len = bin.bin_size;
-    if sig_size != sig_prod_size {
-        return Err(Error::InvalidBounds);
-    }
-    span(
-        sig_dbg_off
-            .checked_add(sig_index)
-            .ok_or(Error::InvalidBounds)?,
-        sig_size,
-        file_len,
-    )?;
-    span(
-        sig_prod_off
-            .checked_add(sig_index)
-            .ok_or(Error::InvalidBounds)?,
-        sig_size,
-        file_len,
-    )?;
     check_load_layout(&img)?;
     Ok(img)
 }
@@ -335,6 +350,22 @@ fn check_dma(base: u64, size: u64) -> Result<(), Error> {
         Some(end) if end <= 1u64 << GV11B_DMA_BITS => Ok(()),
         _ => Err(Error::DmaOutOfRange),
     }
+}
+
+/// Copies the selected (`Prod` or `Dbg`) HS signature into `sig_patch_loc`.
+pub fn patch_hs_signature(file: &mut [u8], img: &HsAcrImage, image: AcrImage) -> Result<(), Error> {
+    let src = img.sig_offset(image) as usize;
+    let len = img.sig_size as usize;
+    let src_end = src.checked_add(len).ok_or(Error::InvalidBounds)?;
+    let dst = (img.bin.data_offset as usize)
+        .checked_add(img.sig_patch_loc as usize)
+        .ok_or(Error::InvalidBounds)?;
+    let dst_end = dst.checked_add(len).ok_or(Error::InvalidBounds)?;
+    if src_end > file.len() || dst_end > file.len() {
+        return Err(Error::Truncated);
+    }
+    file.copy_within(src..src_end, dst);
+    Ok(())
 }
 
 /// Patches the non-WPR blob location into the image's `flcn_acr_desc_v1`
@@ -729,7 +760,36 @@ fn check_hwcfg<R: RegisterIo>(io: &mut R, img: &HsAcrImage) -> Result<(), Error>
     Ok(())
 }
 
-fn load_hs_image<R: RegisterIo>(io: &mut R, file: &[u8], img: &HsAcrImage) -> Result<(), Error> {
+fn write_dmem_patched<R: RegisterIo>(
+    io: &mut R,
+    dmem: &[u8],
+    patch_off: usize,
+    sig: &[u8],
+) -> Result<(), Error> {
+    let patch_end = patch_off
+        .checked_add(sig.len())
+        .filter(|&end| end <= dmem.len())
+        .ok_or(Error::InvalidBounds)?;
+    for (idx, chunk) in dmem.as_chunks::<4>().0.iter().enumerate() {
+        let base = idx * 4;
+        let mut word = *chunk;
+        for (byte_idx, byte) in word.iter_mut().enumerate() {
+            let pos = base + byte_idx;
+            if pos >= patch_off && pos < patch_end {
+                *byte = sig[pos - patch_off];
+            }
+        }
+        io.write32(PMU_DMEMD, u32::from_le_bytes(word))?;
+    }
+    Ok(())
+}
+
+fn load_hs_image<R: RegisterIo>(
+    io: &mut R,
+    file: &[u8],
+    img: &HsAcrImage,
+    image: AcrImage,
+) -> Result<(), Error> {
     let nmem = img
         .seg(file, img.non_sec_code_off, img.non_sec_code_size)
         .ok_or(Error::Truncated)?;
@@ -739,28 +799,35 @@ fn load_hs_image<R: RegisterIo>(io: &mut R, file: &[u8], img: &HsAcrImage) -> Re
     let dmem = img
         .seg(file, img.data_off, img.data_size)
         .ok_or(Error::Truncated)?;
+    let sig = img.signature(file, image).ok_or(Error::Truncated)?;
+    let patch_off = img
+        .sig_patch_loc
+        .checked_sub(img.data_off)
+        .ok_or(Error::InvalidBounds)? as usize;
     load_imem(io, 0, img.non_sec_code_off / BLOCK, false, nmem)?;
     let secure_dst = align(img.non_sec_code_size, BLOCK)?;
     load_imem(io, secure_dst, img.app_code_off / BLOCK, true, imem)?;
     io.write32(PMU_DMEMC, MEMC_AINCW)?;
-    write_words(io, PMU_DMEMD, dmem)
+    write_dmem_patched(io, dmem, patch_off, sig)
 }
 
 /// Boots the patched HS ACR on the PMU falcon by PIO and waits for halt
 /// (`nvgpu_falcon_hs_ucode_load_bootstrap` + `nvgpu_acr_wait_for_completion`).
-/// `file` must already carry `patch_acr_desc_v1`.
+/// `file` must already carry `patch_acr_desc_v1`; `image` selects the prod or
+/// dbg HS signature patched into `sig_patch_loc` during DMEM upload.
 pub fn run_pmu_hs_acr<R: RegisterIo, D: FnMut(u32)>(
     io: &mut R,
     mut delay: D,
     file: &[u8],
     img: &HsAcrImage,
+    image: AcrImage,
     inst: &PmuInstBlock,
 ) -> Result<AcrStatus, Error> {
     inst.validate()?;
     reset_pmu(io, &mut delay)?;
     check_hwcfg(io, img)?;
     setup_boot_config(io, inst)?;
-    load_hs_image(io, file, img)?;
+    load_hs_image(io, file, img, image)?;
     io.write32(PMU_MAILBOX0, ACR_MAILBOX0_SENTINEL)?;
     io.write32(PMU_DMACTL, 0)?;
     io.write32(PMU_BOOTVEC, 0)?;
@@ -781,7 +848,10 @@ pub fn run_pmu_hs_acr<R: RegisterIo, D: FnMut(u32)>(
         bar0_error: io.read32(PMU_BAR0_ERROR_STATUS)?,
         ecc_status: io.read32(PMU_ECC_STATUS)?,
     };
-    if status.mailbox0 != 0 || status.bar0_error != 0 {
+    if status.mailbox0 != 0
+        || status.bar0_error != 0
+        || status.ecc_status & PMU_ECC_UNCORRECTED_MASK != 0
+    {
         return Err(Error::AcrFailed(status));
     }
     Ok(status)

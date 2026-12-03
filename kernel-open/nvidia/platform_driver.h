@@ -14,6 +14,7 @@
 #define NV_RS_PLAT_BUS               0U
 #define NV_RS_PLAT_SLOT              0U
 #define NV_RS_PLAT_FUNC              0U
+#define NV_RS_PLAT_GPU_ID            (((NV_RS_PLAT_DOMAIN) << 16) | ((NV_RS_PLAT_BUS) << 8) | (NV_RS_PLAT_SLOT))
 #define NV_RS_GV11B_PCI_VENDOR       0x10deU
 #define NV_RS_GV11B_PCI_DEVICE       0x015bU
 
@@ -48,6 +49,7 @@ int nv_rs_platform_load_gv11b_fw(struct nv_rs_platform_gpu *g);
 void nv_rs_platform_release_gv11b_fw(struct nv_rs_platform_gpu *g);
 int nv_rs_platform_alloc_inst_block(struct nv_rs_platform_gpu *g, u64 *dma_out, u32 *bar2_reg_out);
 void nv_rs_platform_free_inst_block(struct nv_rs_platform_gpu *g);
+int nv_rs_platform_bind_bar2(struct nv_rs_platform_gpu *g);
 int nv_rs_platform_irq_register(struct nv_rs_platform_gpu *g);
 void nv_rs_platform_irq_unregister(struct nv_rs_platform_gpu *g);
 unsigned long nv_rs_platform_irq_count(const struct nv_rs_platform_gpu *g);

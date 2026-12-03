@@ -16,6 +16,7 @@ Comparison of all **43 discrete GPU chip tuples** in NVIDIA **580.178.04** (`src
 | **Maxwell 2** | `0x12` | GM200, GM204, GM206 (GTX 960–980 Ti, Titan X, Tesla M40/M60) | Pre-GSP | V1 | Supported | **HAL + Unicorn-verified offline** *(untested on physical silicon)* |
 | **Pascal** | `0x13` | GP100, GP102, GP104, GP106, GP107, GP108 (Tesla P100/P40/P4, GTX 1050–1080 Ti) | Pre-GSP | V2 | Supported | **HAL + Unicorn-verified offline** *(untested on physical silicon)* |
 | **Volta** | `0x14` | **GV100 (Tesla V100 PCIe / SXM2 16GB & 32GB, Quadro GV100, Titan V)** | Pre-GSP | V2 | Supported | **LIVE PHYSICAL SILICON VERIFIED (0-diff)** on 8× V100-SXM2-32GB |
+| **Volta Integrated (Tegra194)** | `0x15` | **GV11B (Jetson AGX Xavier, `17000000.gpu`, `sm_72`)** | Pre-GSP (sysmem ACR) | V2 (`VoltaIntegrated`, 40-bit DMA) | Tegra L4T / `nvgpu` | **Profile/RMAPI/MMU merged (`#355`/`#356`); ARM64 platform/DRM/hwmon/BAR2 `[O]` verified on Xavier in open stack (`#385`/`#434`/`#435`/`#438`/`#439`/`#440`/`#441`/`#443`/`#452`)** — signed `7.3.6-xavier1-gpu` live `[O]` (`boot0=0x15b000a1`, `boot42=0x15ba1000`, `dma=40-bit`, `NV_ESC_CARD_INFO`, `/dev/nvidia-rs-rmapi-gpu0`, `nvdriver` hwmon `gpc_clock_mhz=318`, render-only DRM `gpu_id=0xffff0000` coexisting with `tegra-drm`, 10-blob `/lib/firmware/gv11b/*.bin` validation, `0x1714` sysmem BAR2 bind + GIC IRQs); runtime PMU HS ACR & CUDA execution `[A]`/in-progress |
 | **Turing** | `0x16` | TU102, TU104, TU106, TU116, TU117 (Tesla T4, RTX 2060–2080 Ti, GTX 1650–1660 Ti) | GSP-RM (`gsp_tu10x.bin`) | V2 | Supported | **GSP-RM loader + HALs wired & Unicorn-verified offline** *(untested on physical silicon)* |
 | **Ampere** | `0x17` | GA100 (`gsp_tu10x.bin`), GA102–GA107 (`gsp_ga10x.bin`) (A100, A10/A30/A40, RTX 3050–3090 Ti) | GSP-RM | V2 | Supported | **GSP-RM loader + HALs wired & Unicorn-verified offline** *(untested on physical silicon)* |
 | **Hopper** | `0x18` | GH100 (H100, H200) | GSP-RM (`gsp_ga10x.bin`) | V3 | Supported | **GSP-RM loader + MMU V3 + HALs wired & Unicorn-verified offline** *(untested on physical silicon)* |
@@ -23,7 +24,7 @@ Comparison of all **43 discrete GPU chip tuples** in NVIDIA **580.178.04** (`src
 | **Blackwell 1** | `0x1a` | GB100, GB102, GB10B (B100, B200, GB200) | GSP-RM (`gsp_ga10x.bin`) | V3 | Supported | **GSP-RM loader + MMU V3 + HALs wired & Unicorn-verified offline** *(untested on physical silicon)* |
 | **Blackwell 2** | `0x1b` | GB202, GB203, GB205, GB206, GB207, GB20B (RTX 5070–5090, RTX PRO Blackwell) | GSP-RM (`620.70.06` MCTP/NVDM default, `580` compat) | V3 | Supported | **GSP-RM 620.70.06 loader + MMU V3 + HALs wired & verified offline** *(untested on physical silicon)* |
 | **Rubin** | `0x1c` | GR100 | GSP-RM (`620.70.06` MCTP/NVDM) | V3 | Supported (620.x) | **Arch profile + GSP-RM 620.70.06 wired & verified offline** *(untested on physical silicon)* |
-| **Tegra SoC** | `soc != 0` | T194 / T234 / T264 (Jetson Orin / Thor) | SoC | — | Tegra builds | **Not supported** (x86_64 discrete PCIe driver only) |
+| **Tegra Orin / Thor** | `soc != 0` | T234 / T264 (Jetson Orin / Thor) | SoC | — | Tegra builds | **Not supported** (x86_64 discrete PCIe + experimental ARM64 T194 GV11B opt-in only) |
 
 ---
 

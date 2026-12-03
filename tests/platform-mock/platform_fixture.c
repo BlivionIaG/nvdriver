@@ -104,6 +104,20 @@ int main(void) {
     assert(!nv_rs_mock_gpu_in_use);
     assert(c_gpu.enabled == 0 && rst.deasserted == 0 && !pdev.dev.pm_enabled);
 
+    /* Tegra genpd (pm_domain != NULL) owns GPU reset via MRQ_PG; direct reset_control is skipped. */
+    {
+        int dummy_genpd = 1;
+        bar0[0] = 0x15b000a2U;
+        bar0[0xa00 / 4] = 0x15b000a2U;
+        pdev.dev.pm_domain = &dummy_genpd;
+        rst.deasserted = 0;
+        assert(nv_rs_platform_probe(&pdev) == 0);
+        assert(rst.deasserted == 0);
+        nv_rs_platform_remove(&pdev);
+        pdev.dev.pm_domain = NULL;
+        assert(!nv_rs_mock_gpu_in_use);
+    }
+
     nv_rs_platform_driver_unregister();
     assert(nv_rs_mock_plat_registered == 0);
     printf("platform_driver.c host fixture: PASS\n");

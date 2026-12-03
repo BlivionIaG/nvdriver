@@ -14,9 +14,9 @@ static void put32(u8 *b, size_t off, u32 v) {
 }
 
 int main(void) {
-    static u32 bar0[0x1000 / 4];
+    static u32 bar0[0x2000 / 4];
     struct platform_device pdev;
-    struct clk c_gpu = {0}, c_pwr = {0}, c_fuse = {0};
+    struct clk c_gpu = { .rate_hz = 675000000UL }, c_pwr = {0}, c_fuse = {0};
     struct reset_control rst = {0};
     struct nv_rs_platform_gpu *g;
     u32 val = 0;
@@ -25,7 +25,7 @@ int main(void) {
     memset(&pdev, 0, sizeof(pdev));
     pdev.name = "17000000.gpu";
     pdev.res[0].start = 0x17000000ULL;
-    pdev.res[0].end = 0x17000fffULL;
+    pdev.res[0].end = 0x17001fffULL;
     pdev.res[0].flags = IORESOURCE_MEM;
     pdev.num_resources = 1;
     pdev.irqs[0] = 70;
@@ -62,11 +62,15 @@ int main(void) {
     assert(rst.deasserted == 1);
     assert(pdev.dev.pm_enabled && pdev.dev.pm_usage == 1);
     assert(nv_rs_platform_bar0_info(g, &phys, &len) == 0);
-    assert(phys == 0x17000000ULL && len == 0x1000ULL);
+    assert(phys == 0x17000000ULL && len == 0x2000ULL);
 #ifndef ENOSPC
 #define ENOSPC 28
 #endif
     assert(nv_rs_mock_rmapi_registered == 1);
+    assert(nv_rs_mock_hwmon_registered == 1);
+    assert(nv_rs_mock_hwmon_gpu_id == NV_RS_PLAT_GPU_ID);
+    assert(nv_rs_mock_hwmon_cap_mw == 15000U && nv_rs_mock_hwmon_tmax == 95U && nv_rs_mock_hwmon_tcrit == 105U);
+    assert(nv_rs_mock_hwmon_sample.gpc_mhz == 675U);
     assert(nv_rs_mock_rmapi_early_read_rc == 0 && nv_rs_mock_rmapi_early_boot42 == 0x15b000a2U);
     assert(nv_rs_mock_rmapi_desc.domain == NV_RS_PLAT_DOMAIN);
     assert(nv_rs_mock_rmapi_desc.device == NV_RS_GV11B_PCI_DEVICE);
@@ -77,10 +81,11 @@ int main(void) {
     assert(nv_rs_platform_write32(g, 0x100, 0x1234abcdU) == 0);
     assert(nv_rs_platform_read32(g, 0x100, &val) == 0 && val == 0x1234abcdU);
     assert(nv_rs_platform_read32(g, 0x101, &val) == -EINVAL);
-    assert(nv_rs_platform_read32(g, 0x1000, &val) == -ERANGE);
+    assert(nv_rs_platform_read32(g, 0x2000, &val) == -ERANGE);
 
     nv_rs_platform_remove(&pdev);
     assert(nv_rs_mock_rmapi_registered == 0);
+    assert(nv_rs_mock_hwmon_registered == 0);
     assert(nv_rs_mock_rmapi_read32 == NULL);
     assert(!nv_rs_mock_gpu_in_use);
     assert(c_gpu.enabled == 0 && c_pwr.enabled == 0 && c_fuse.enabled == 0);
@@ -224,12 +229,35 @@ int main(void) {
         assert(bar0[NV_RS_PMC_INTR_EN_CLEAR_1 / 4] == 0x00000020U);
         assert(nv_rs_platform_irq_count(g) == 2UL);
 
-        /* remove() tears down IRQs, instance block, and all firmware blobs cleanly. */
+        /* remove() tears down IRQs, instance block, hwmon, and all firmware blobs cleanly. */
         nv_rs_platform_remove(&pdev);
         assert(!nv_rs_mock_gpu_in_use);
+        assert(nv_rs_mock_hwmon_registered == 0);
         assert(nv_rs_mock_fw_held == 0);
         assert(!nv_rs_mock_irqs[0].active && !nv_rs_mock_irqs[1].active);
         assert(pdev.dev.mock_inst_allocs == pdev.dev.mock_inst_frees);
+
+        /* Staged tegra_gv11b_bringup=2 performs FW + sysmem BAR2 alloc/bind + IRQ during probe. */
+        bar0[NV_RS_PBUS_BAR2_BLOCK_OFF / 4] = 0U;
+        tegra_gv11b_bringup = 2U;
+        assert(nv_rs_platform_probe(&pdev) == 0);
+        g = (struct nv_rs_platform_gpu *)platform_get_drvdata(&pdev);
+        assert(g != NULL && g->fw_loaded && g->bar2_bound);
+        assert(bar0[NV_RS_PBUS_BAR2_BLOCK_OFF / 4] == bar2_reg);
+        assert(nv_rs_mock_fw_held == NV_RS_GV11B_FW_COUNT);
+        assert(nv_rs_mock_hwmon_registered == 1 && nv_rs_mock_rmapi_registered == 1);
+        assert(nv_rs_mock_irqs[0].active && nv_rs_mock_irqs[1].active);
+        nv_rs_platform_remove(&pdev);
+        assert(!nv_rs_mock_gpu_in_use && nv_rs_mock_fw_held == 0 && nv_rs_mock_hwmon_registered == 0);
+        assert(nv_rs_mock_rmapi_registered == 0 && !nv_rs_mock_irqs[0].active);
+
+        /* Staged bringup FW error rolls back hwmon, RMAPI, power, and clocks cleanly. */
+        nv_rs_mock_fw_fail_idx = 3;
+        assert(nv_rs_platform_probe(&pdev) == -ENOENT);
+        nv_rs_mock_fw_fail_idx = -1;
+        tegra_gv11b_bringup = 0U;
+        assert(!nv_rs_mock_gpu_in_use && nv_rs_mock_hwmon_registered == 0 && nv_rs_mock_rmapi_registered == 0);
+        assert(c_gpu.enabled == 0 && rst.deasserted == 0 && !pdev.dev.pm_enabled);
     }
 
     nv_rs_platform_driver_unregister();

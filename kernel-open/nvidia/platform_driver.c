@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 typedef int32_t s32;
 typedef uint32_t u32;
 typedef uint64_t u64;
@@ -273,7 +274,7 @@ static int nv_rs_gv11b_encode_bar2_bind(u64 dma_addr, u32 *out_reg)
     *out_reg = 0xc0000000U | (2U << 28) | (u32)(dma_addr >> 12);
     return 0;
 }
-struct clk { int enabled; };
+struct clk { int enabled; unsigned long rate_hz; };
 struct reset_control { int deasserted; };
 struct platform_device {
     const char *name;
@@ -347,6 +348,7 @@ static inline struct clk *devm_clk_get_optional(struct device *dev, const char *
 }
 static inline int clk_prepare_enable(struct clk *c) { if (c) c->enabled++; return 0; }
 static inline void clk_disable_unprepare(struct clk *c) { if (c && c->enabled > 0) c->enabled--; }
+static inline unsigned long clk_get_rate(struct clk *c) { return c ? c->rate_hz : 0UL; }
 static inline struct reset_control *devm_reset_control_get_optional(struct device *dev, const char *id)
 {
     struct platform_device *pdev = (struct platform_device *)((char *)dev - offsetof(struct platform_device, dev));
@@ -442,6 +444,47 @@ void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)
     if (rel)
         rel(cookie);
 }
+#define NV_RS_HWMON_VALID_POWER_CAP (1u << 4)
+#define NV_RS_HWMON_VALID_GPC_CLK   (1u << 6)
+struct nv_rs_hwmon_sample {
+    u32 valid_mask;
+    s32 temp_mc, temp_max_mc, temp_crit_mc;
+    u64 power_uw, power_cap_uw;
+    u32 volt_mv, gpc_mhz, mem_mhz, gpu_util_pct, mem_util_pct, pstate;
+};
+static int nv_rs_mock_hwmon_registered;
+static int nv_rs_mock_hwmon_fail;
+static u32 nv_rs_mock_hwmon_gpu_id;
+static u32 nv_rs_mock_hwmon_cap_mw, nv_rs_mock_hwmon_tmax, nv_rs_mock_hwmon_tcrit;
+static struct nv_rs_hwmon_sample nv_rs_mock_hwmon_sample;
+static int nv_rs_hwmon_register_dev(struct device *dev, u32 gpu_id)
+{
+    (void)dev;
+    if (nv_rs_mock_hwmon_fail < 0)
+        return nv_rs_mock_hwmon_fail;
+    nv_rs_mock_hwmon_registered++;
+    nv_rs_mock_hwmon_gpu_id = gpu_id;
+    return 0;
+}
+static void nv_rs_hwmon_unregister_dev(struct device *dev)
+{
+    (void)dev;
+    if (nv_rs_mock_hwmon_registered > 0)
+        nv_rs_mock_hwmon_registered--;
+}
+static void nv_rs_hwmon_set_limits(u32 gpu_id, u32 cap_mw, u32 tmax, u32 tcrit)
+{
+    if (gpu_id == nv_rs_mock_hwmon_gpu_id) {
+        nv_rs_mock_hwmon_cap_mw = cap_mw;
+        nv_rs_mock_hwmon_tmax = tmax;
+        nv_rs_mock_hwmon_tcrit = tcrit;
+    }
+}
+static void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *s)
+{
+    if (s && gpu_id == nv_rs_mock_hwmon_gpu_id)
+        nv_rs_mock_hwmon_sample = *s;
+}
 #else
 #include <linux/atomic.h>
 #include <linux/clk.h>
@@ -461,6 +504,7 @@ void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)
 #include <linux/reset.h>
 #include <linux/slab.h>
 #include <linux/version.h>
+#include "hwmon_adapter.h"
 #include "platform_driver.h"
 #include "rmapi_node.h"
 
@@ -511,6 +555,11 @@ module_param(tegra_gv11b, bool, 0400);
 MODULE_PARM_DESC(tegra_gv11b,
                  "Opt-in Tegra194 internal GV11B (nvidia,gv11b) platform device binding (default: 0)");
 
+static unsigned int tegra_gv11b_bringup = 0;
+module_param(tegra_gv11b_bringup, uint, 0400);
+MODULE_PARM_DESC(tegra_gv11b_bringup,
+                 "Tegra194 GV11B bring-up stage (0=probe+rmapi+hwmon, 1=+fw+bar2_inst+irq, 2=+bar2_bind; default: 0)");
+
 struct nv_rs_platform_gpu {
     struct kref refcount;
     struct platform_device *pdev;
@@ -535,6 +584,7 @@ struct nv_rs_platform_gpu {
     void *inst_cpu;
     dma_addr_t inst_dma;
     u32 bar2_block_reg;
+    bool bar2_bound;
     bool irq_stall_registered;
     bool irq_nonstall_registered;
     atomic_t irq_events;
@@ -544,6 +594,7 @@ struct nv_rs_platform_gpu {
     bool clk_fuse_on;
     bool reset_deasserted;
     bool rmapi_registered;
+    bool hwmon_registered;
     bool removed;
 };
 
@@ -710,6 +761,7 @@ void nv_rs_platform_free_inst_block(struct nv_rs_platform_gpu *g)
     }
     g->inst_dma = 0;
     g->bar2_block_reg = 0;
+    g->bar2_bound = false;
 }
 
 int nv_rs_platform_alloc_inst_block(struct nv_rs_platform_gpu *g, u64 *dma_out, u32 *bar2_reg_out)
@@ -743,6 +795,31 @@ int nv_rs_platform_alloc_inst_block(struct nv_rs_platform_gpu *g, u64 *dma_out, 
         *dma_out = (u64)g->inst_dma;
     if (bar2_reg_out)
         *bar2_reg_out = g->bar2_block_reg;
+    return 0;
+}
+
+int nv_rs_platform_bind_bar2(struct nv_rs_platform_gpu *g)
+{
+    u32 readback = 0;
+    int err;
+
+    if (!g || !g->pdev || !g->bar2_block_reg)
+        return -EINVAL;
+    if (nv_rs_platform_is_removed(g))
+        return -ENODEV;
+    err = nv_rs_platform_write32(g, NV_RS_PBUS_BAR2_BLOCK_OFF, g->bar2_block_reg);
+    if (err < 0)
+        return err;
+    err = nv_rs_platform_read32(g, NV_RS_PBUS_BAR2_BLOCK_OFF, &readback);
+    if (err < 0)
+        return err;
+    if ((readback & 0x7fffffffU) != (g->bar2_block_reg & 0x7fffffffU)) {
+        dev_err(&g->pdev->dev,
+                "nvidia_rs: GV11B BAR2 bind mismatch wrote=0x%08x read=0x%08x\n",
+                g->bar2_block_reg, readback);
+        return -EIO;
+    }
+    g->bar2_bound = true;
     return 0;
 }
 
@@ -919,6 +996,39 @@ unsigned int nv_rs_platform_dma_bits(const struct nv_rs_platform_gpu *g)
     return g ? g->dma_bits : 0U;
 }
 
+static void nv_rs_platform_hwmon_init(struct nv_rs_platform_gpu *g)
+{
+    struct device *dev = &g->pdev->dev;
+    unsigned long rate = g->clk_gpu ? clk_get_rate(g->clk_gpu) : 0UL;
+    struct nv_rs_hwmon_sample sample;
+
+    if (nv_rs_hwmon_register_dev(dev, NV_RS_PLAT_GPU_ID) != 0)
+        return;
+    g->hwmon_registered = true;
+    nv_rs_hwmon_set_limits(NV_RS_PLAT_GPU_ID, 15000U, 95U, 105U);
+    memset(&sample, 0, sizeof(sample));
+    sample.valid_mask = NV_RS_HWMON_VALID_POWER_CAP;
+    sample.power_cap_uw = 15000000ULL;
+    if (rate >= 1000000UL) {
+        sample.valid_mask |= NV_RS_HWMON_VALID_GPC_CLK;
+        sample.gpc_mhz = (u32)(rate / 1000000UL);
+    }
+    nv_rs_hwmon_update_sample(NV_RS_PLAT_GPU_ID, &sample);
+}
+
+static void nv_rs_platform_teardown_interfaces(struct nv_rs_platform_gpu *g)
+{
+    if (g->hwmon_registered) {
+        nv_rs_hwmon_unregister_dev(&g->pdev->dev);
+        g->hwmon_registered = false;
+    }
+    if (g->rmapi_registered) {
+        nv_rs_rmapi_node_gpu_remove_by_bdf(NV_RS_PLAT_DOMAIN, NV_RS_PLAT_BUS,
+                                           NV_RS_PLAT_SLOT);
+        g->rmapi_registered = false;
+    }
+}
+
 static int nv_rs_platform_probe(struct platform_device *pdev)
 {
     struct device *dev = &pdev->dev;
@@ -1078,11 +1188,32 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
             g->rmapi_registered = true;
         }
     }
+    nv_rs_platform_hwmon_init(g);
+    if (tegra_gv11b_bringup >= 1U) {
+        err = nv_rs_platform_load_gv11b_fw(g);
+        if (err < 0)
+            goto fail_bringup;
+        err = nv_rs_platform_alloc_inst_block(g, NULL, NULL);
+        if (err < 0)
+            goto fail_bringup;
+        err = nv_rs_platform_irq_register(g);
+        if (err < 0)
+            goto fail_bringup;
+    }
+    if (tegra_gv11b_bringup >= 2U) {
+        err = nv_rs_platform_bind_bar2(g);
+        if (err < 0)
+            goto fail_bringup;
+    }
     dev_info(dev,
-             "nvidia_rs: GV11B platform probe boot0=0x%08x boot42=0x%08x dma=%u-bit irq=%d\n",
-             g->boot0, g->boot42, g->dma_bits, g->irq_stall);
+             "nvidia_rs: GV11B platform probe boot0=0x%08x boot42=0x%08x dma=%u-bit irq=%d bringup=%u fw=%u bar2=0x%08x hwmon=%u\n",
+             g->boot0, g->boot42, g->dma_bits, g->irq_stall, tegra_gv11b_bringup,
+             g->fw_loaded ? 1U : 0U, g->bar2_block_reg, g->hwmon_registered ? 1U : 0U);
     return 0;
 
+fail_bringup:
+    platform_set_drvdata(pdev, NULL);
+    nv_rs_platform_teardown_interfaces(g);
 fail_power:
     nv_rs_platform_quiesce(g);
 fail_alloc:
@@ -1103,9 +1234,7 @@ static int nv_rs_platform_remove(struct platform_device *pdev)
         WRITE_ONCE(g->removed, true);
         mutex_unlock(&g->access);
         platform_set_drvdata(pdev, NULL);
-        if (g->rmapi_registered)
-            nv_rs_rmapi_node_gpu_remove_by_bdf(NV_RS_PLAT_DOMAIN, NV_RS_PLAT_BUS,
-                                               NV_RS_PLAT_SLOT);
+        nv_rs_platform_teardown_interfaces(g);
         nv_rs_platform_quiesce(g);
         kref_put(&g->refcount, nv_rs_platform_free);
     }

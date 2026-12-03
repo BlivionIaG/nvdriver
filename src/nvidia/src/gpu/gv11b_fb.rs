@@ -22,7 +22,9 @@ const PRI_RINGMASTER_ENUMERATE_AND_START: u32 = 4;
 const FB_NISO_FLUSH_SYSMEM_ADDR: u32 = 0x10_0c10;
 const FB_MMU_CTRL: u32 = 0x10_0c80;
 const FB_MMU_CTRL_PRI_FIFO_EMPTY_FALSE: u32 = 0x8000;
+const FB_MMU_CTRL_PRI_FIFO_SPACE: u32 = 0x00ff_0000;
 const FB_MMU_CTRL_ATOMIC_MODE_MASK: u32 = 0x0300_0000;
+const FB_MMU_CTRL_SYS_NCOH_ATOMIC: u32 = 0x0800_0000;
 const FB_MMU_CTRL_ATOMIC_MODE_RMW: u32 = 0x0200_0000;
 const FB_MMU_INVALIDATE_PDB: u32 = 0x10_0cb8;
 const FB_MMU_INVALIDATE: u32 = 0x10_0cbc;
@@ -96,9 +98,17 @@ fn sys_aperture(aperture: Aperture) -> Result<u32, Error> {
     }
 }
 
-fn poll_clear<R: RegisterIo>(io: &mut R, reg: u32, mask: u32, polls: u32) -> Result<(), Error> {
+/// Reads `reg` up to `polls` times until `reg & mask` is non-zero (`set`)
+/// or zero (`!set`).
+fn poll<R: RegisterIo>(
+    io: &mut R,
+    reg: u32,
+    mask: u32,
+    set: bool,
+    polls: u32,
+) -> Result<(), Error> {
     for _ in 0..polls {
-        if io.read32(reg)? & mask == 0 {
+        if (io.read32(reg)? & mask != 0) == set {
             return Ok(());
         }
     }
@@ -114,12 +124,20 @@ fn set_bits<R: RegisterIo>(io: &mut R, reg: u32, mask: u32, bits: u32) -> Result
 /// Starts privring enumeration and waits for the command to clear.
 pub fn privring_enumerate<R: RegisterIo>(io: &mut R, polls: u32) -> Result<(), Error> {
     io.write32(PRI_RINGMASTER_COMMAND, PRI_RINGMASTER_ENUMERATE_AND_START)?;
-    poll_clear(io, PRI_RINGMASTER_COMMAND, u32::MAX, polls)
+    poll(io, PRI_RINGMASTER_COMMAND, u32::MAX, false, polls)
 }
 
 /// `(addr >> 8) | aperture`; `addr` must already be 4 KiB aligned.
 fn debug_buffer(phys: u64, aperture: u32) -> u32 {
     (phys >> 8) as u32 | aperture
+}
+
+/// `0x100c80` atomic bits: RMW mode, plus `sys_ncoh` atomics for NCOH sysmem.
+fn mmu_ctrl_atomic(aperture: Aperture) -> u32 {
+    match aperture {
+        Aperture::SystemNoncoherent => FB_MMU_CTRL_ATOMIC_MODE_RMW | FB_MMU_CTRL_SYS_NCOH_ATOMIC,
+        _ => FB_MMU_CTRL_ATOMIC_MODE_RMW,
+    }
 }
 
 /// Programs the sysmem flush page, MMU debug buffers and atomic RMW mode.
@@ -136,8 +154,8 @@ pub fn fb_init_sysmem<R: RegisterIo>(io: &mut R, cfg: &Gv11bFbSysmem) -> Result<
     set_bits(
         io,
         FB_MMU_CTRL,
-        FB_MMU_CTRL_ATOMIC_MODE_MASK,
-        FB_MMU_CTRL_ATOMIC_MODE_RMW,
+        FB_MMU_CTRL_ATOMIC_MODE_MASK | FB_MMU_CTRL_SYS_NCOH_ATOMIC,
+        mmu_ctrl_atomic(cfg.aperture),
     )?;
     set_bits(
         io,
@@ -151,7 +169,8 @@ pub fn fb_init_sysmem<R: RegisterIo>(io: &mut R, cfg: &Gv11bFbSysmem) -> Result<
     Ok(())
 }
 
-/// Invalidates all VAs of a sysmem PDB and waits for the MMU PRI FIFO to drain.
+/// Waits for MMU PRI FIFO space, invalidates all VAs of a sysmem PDB, then
+/// waits for the FIFO to drain. Each wait is bounded by `polls` reads.
 pub fn mmu_invalidate_pdb_sysmem<R: RegisterIo>(
     io: &mut R,
     pdb_phys: u64,
@@ -161,6 +180,7 @@ pub fn mmu_invalidate_pdb_sysmem<R: RegisterIo>(
     sys_aperture(aperture)?;
     check_addr(pdb_phys, PAGE_ALIGN)?;
 
+    poll(io, FB_MMU_CTRL, FB_MMU_CTRL_PRI_FIFO_SPACE, true, polls)?;
     io.write32(
         FB_MMU_INVALIDATE_PDB,
         ((pdb_phys >> 12) << 4) as u32 | PDB_APERTURE_SYS_MEM,
@@ -169,7 +189,13 @@ pub fn mmu_invalidate_pdb_sysmem<R: RegisterIo>(
         FB_MMU_INVALIDATE,
         FB_MMU_INVALIDATE_ALL_VA | FB_MMU_INVALIDATE_TRIGGER,
     )?;
-    poll_clear(io, FB_MMU_CTRL, FB_MMU_CTRL_PRI_FIFO_EMPTY_FALSE, polls)
+    poll(
+        io,
+        FB_MMU_CTRL,
+        FB_MMU_CTRL_PRI_FIFO_EMPTY_FALSE,
+        false,
+        polls,
+    )
 }
 
 /// Decodes one `gmmu_fault_buf_entry` (32 bytes, eight words).
@@ -348,7 +374,7 @@ mod tests {
                 Some(Op::W(0x10_0cc8, 0x1234_5673)),
                 Some(Op::W(0x10_0ccc, 0xabcd_ef03)),
                 Some(Op::R(0x10_0c80)),
-                Some(Op::W(0x10_0c80, 0x0200_1800)),
+                Some(Op::W(0x10_0c80, 0x0a00_1800)),
                 Some(Op::R(0x1f_bc20)),
                 Some(Op::W(0x1f_bc20, 0x0200_0002)),
                 Some(Op::W(0x10_0ce4, u32::MAX)),
@@ -358,7 +384,7 @@ mod tests {
 
     #[test]
     fn gv11b_fb_init_coherent_with_privsec_skips_priv_level_mask() {
-        let mut io = Mock::new().with(FB_MMU_CTRL, 0x0300_0000);
+        let mut io = Mock::new().with(FB_MMU_CTRL, 0x0b00_0000);
         fb_init_sysmem(&mut io, &sysmem(Aperture::SystemCoherent, true)).unwrap();
         assert_eq!(io.ops()[1], Some(Op::W(0x10_0cc8, 0x1234_5672)));
         assert_eq!(io.ops()[2], Some(Op::W(0x10_0ccc, 0xabcd_ef02)));
@@ -401,11 +427,15 @@ mod tests {
     #[test]
     fn gv11b_invalidate_uses_sysmem_target_for_both_coherence_modes() {
         for aperture in [Aperture::SystemCoherent, Aperture::SystemNoncoherent] {
-            let mut io = Mock::new().busy(FB_MMU_CTRL, 0x8000, 1);
+            let mut io =
+                Mock::new()
+                    .with(FB_MMU_CTRL, 0x0001_0000)
+                    .busy(FB_MMU_CTRL, 0x0001_8000, 2);
             mmu_invalidate_pdb_sysmem(&mut io, 0xff_ffff_f000, aperture, 4).unwrap();
             assert_eq!(
                 io.ops(),
                 &[
+                    Some(Op::R(0x10_0c80)),
                     Some(Op::W(0x10_0cb8, 0xffff_fff2)),
                     Some(Op::W(0x10_0cbc, 0x8000_0001)),
                     Some(Op::R(0x10_0c80)),
@@ -417,9 +447,9 @@ mod tests {
 
     #[test]
     fn gv11b_invalidate_encodes_low_pdb_and_never_writes_hi() {
-        let mut io = Mock::new();
+        let mut io = Mock::new().with(FB_MMU_CTRL, 0x0001_0000);
         mmu_invalidate_pdb_sysmem(&mut io, 0x1_2345_6000, Aperture::SystemCoherent, 1).unwrap();
-        assert_eq!(io.ops()[0], Some(Op::W(0x10_0cb8, 0x0123_4562)));
+        assert_eq!(io.ops()[1], Some(Op::W(0x10_0cb8, 0x0123_4562)));
         assert!(io
             .ops()
             .iter()
@@ -437,10 +467,34 @@ mod tests {
         assert_eq!(r, Err(Error::Alignment));
         assert_eq!(io.len, 0);
 
-        let mut io = Mock::new().busy(FB_MMU_CTRL, 0xffff_ffff, u32::MAX);
+        let mut io = Mock::new().busy(FB_MMU_CTRL, 0x00ff_8000, u32::MAX);
         let r = mmu_invalidate_pdb_sysmem(&mut io, 0x1000, Aperture::SystemNoncoherent, 5);
         assert_eq!(r, Err(Error::Timeout));
-        assert_eq!(io.len, 7);
+        assert_eq!(io.len, 8);
+        assert_eq!(io.writes(), 2);
+    }
+
+    #[test]
+    fn gv11b_invalidate_waits_for_fifo_space_before_any_write() {
+        let mut io = Mock::new()
+            .with(FB_MMU_CTRL, 0x0001_0000)
+            .busy(FB_MMU_CTRL, 0xff00_ffff, 2);
+        mmu_invalidate_pdb_sysmem(&mut io, 0x1000, Aperture::SystemCoherent, 3).unwrap();
+        assert_eq!(
+            &io.ops()[..4],
+            &[
+                Some(Op::R(0x10_0c80)),
+                Some(Op::R(0x10_0c80)),
+                Some(Op::R(0x10_0c80)),
+                Some(Op::W(0x10_0cb8, 0x12)),
+            ]
+        );
+
+        let mut io = Mock::new().busy(FB_MMU_CTRL, 0xff00_ffff, u32::MAX);
+        let r = mmu_invalidate_pdb_sysmem(&mut io, 0x1000, Aperture::SystemCoherent, 3);
+        assert_eq!(r, Err(Error::Timeout));
+        assert_eq!(io.len, 3);
+        assert_eq!(io.writes(), 0);
     }
 
     #[test]

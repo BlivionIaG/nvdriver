@@ -247,6 +247,24 @@ Tegra194 integrated `GV11B` (`17000000.gpu`, `sm_72`, unified sysmem, 40-bit DMA
 
 Before loading on Xavier, stop any desktop/display user holding `/dev/nvgpu/igpu0/*` and `rmmod nvgpu`, and sign `.ko` files with the active kernel key when `sig_enforce=Y`. In an unconditional `EXIT` cleanup trap, release `17000000.gpu` first by unloading `nvidia_rs_drm` and `nvidia_rs` (`rmmod nvidia_rs_drm nvidia_rs`, or unbinding `/sys/bus/platform/drivers/nvidia_rs_gv11b/unbind`) before running `modprobe nvgpu` and restarting the display manager (`sddm`). Runtime PMU HS ACR + GR/PFIFO CUDA execution for integrated `GV11B` remains in progress.
 
+```bash
+set -eu
+restore() {
+  sudo rmmod nvidia_rs_drm nvidia_rs 2>/dev/null || true
+  sudo modprobe nvgpu || true
+  sudo systemctl start sddm || true
+}
+trap restore EXIT
+
+sudo systemctl stop sddm
+sudo rmmod nvgpu
+
+# Stage 0 / 1 / 2 opt-in bring-up (run sequentially with clean rmmod between stages)
+sudo insmod kernel-open/nvidia_rs.ko tegra_gv11b=1 tegra_gv11b_bringup=2
+sudo insmod kernel-open/nvidia_rs_drm.ko tegra_gv11b=1
+sudo rmmod nvidia_rs_drm nvidia_rs
+```
+
 ### Decoding Common `bringup note` & RM Control Logs
 - `4c470001`..`4c470004`: Legacy Maxwell/Pascal pre-GSP bring-up stage milestones (firmware pack, ACR, FECS golden context size, runtime active).
 - `47520001`..`4752001a`: Volta GV100 GR/engine milestones (`4752001a 00000000` confirms clean teardown).

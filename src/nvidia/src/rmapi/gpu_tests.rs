@@ -5791,6 +5791,7 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
 }
 
 #[test]
+<<<<<<< HEAD
 fn gv11b_sm72_identity_and_ce_caps_match_xavier() {
     use crate::rmapi::gpu::{
         ce_all_caps_for_arch, gpu_name_string, gpu_short_name_string, gr_arch_sm_params,
@@ -5875,4 +5876,13 @@ fn gv11b_sm72_identity_and_ce_caps_match_xavier() {
         u16::from_le_bytes([partial_caps[6], partial_caps[7]]),
         0x03e8
     );
+}
+
+#[test]
+fn gv11b_facts_initialize_xavier_15w_power_limit_default() {
+    let gv11b = GpuFacts::new(0x15b0_00a2, 0x15b0_10de, 0x15b0_10de, 0xa2);
+    assert_eq!(gv11b.power_limit_mw, 15_000);
+
+    let gv100 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
+    assert_eq!(gv100.power_limit_mw, 300_000);
 }

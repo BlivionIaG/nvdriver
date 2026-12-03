@@ -440,7 +440,7 @@ pub unsafe extern "C" fn nv_rs_gv11b_compose_wpr_blob(
     if out_blob_size.is_null() || !out_blob_size.is_aligned() {
         return EINVAL;
     }
-    let (Some(fecs_sl), Some(fecs_sig), Some(gpccs_sl), Some(gpccs_sig), Some(net_sl), Some(dst)) = (unsafe {
+    let Some((fecs_sl, fecs_sig, gpccs_sl, gpccs_sig, net_sl, dst)) = (unsafe {
         byte_slice(fecs_bytes, fecs_len)
             .zip(byte_slice(fecs_sig_bytes, fecs_sig_len))
             .zip(byte_slice(gpccs_bytes, gpccs_len))

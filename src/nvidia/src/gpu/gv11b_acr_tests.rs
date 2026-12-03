@@ -1,0 +1,580 @@
+extern crate std;
+
+use super::*;
+use std::collections::BTreeMap;
+use std::vec;
+use std::vec::Vec;
+
+const ACR_FILE_BYTES: usize = 24832;
+const DATA_OFFSET: usize = 0x200;
+const OS_DATA: usize = 0x2c00;
+
+fn put(buf: &mut [u8], off: usize, value: u32) {
+    buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn get(buf: &[u8], off: usize) -> u32 {
+    read_u32_le(buf, off).unwrap()
+}
+
+fn get64(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+}
+
+fn put_words(buf: &mut [u8], off: usize, words: &[u32]) {
+    for (i, w) in words.iter().enumerate() {
+        put(buf, off + i * 4, *w);
+    }
+}
+
+/// Header values parsed from the L4T `acr_ucode_prod.bin` (analysis doc §3).
+fn acr_file() -> Vec<u8> {
+    let mut f = vec![0u8; ACR_FILE_BYTES];
+    put_words(&mut f, 0, &[0x10de, 1, 0x6100, 0x100, 0x200, 0x5f00]);
+    put_words(
+        &mut f,
+        0x100,
+        &[0x120, 0x10, 0x130, 0x10, 0x140, 0x144, 0x148, 0x24],
+    );
+    put(&mut f, 0x140, 0x3d00);
+    put(&mut f, 0x144, 0);
+    put_words(
+        &mut f,
+        0x148,
+        &[0, 0x100, 0x2c00, 0x1200, 1, 0x100, 0x2b00, 0x100, 0],
+    );
+    for (i, b) in f[DATA_OFFSET..].iter_mut().enumerate() {
+        *b = (i as u8) | 1;
+    }
+    f
+}
+
+#[derive(Default)]
+struct Mock {
+    regs: BTreeMap<u32, u32>,
+    writes: Vec<(u32, u32)>,
+    halt: bool,
+    scrub_stuck: bool,
+    mailbox0_after: u32,
+    bar0_error: u32,
+}
+
+impl Mock {
+    fn pmu(mailbox0_after: u32) -> Self {
+        let mut m = Mock {
+            halt: true,
+            mailbox0_after,
+            ..Default::default()
+        };
+        // 0x100 IMEM blocks (64 KiB), 0x40 DMEM blocks (16 KiB).
+        m.regs.insert(PMU_HWCFG, 0x100 | (0x40 << 9));
+        m
+    }
+
+    fn writes_to(&self, reg: u32) -> Vec<u32> {
+        self.writes
+            .iter()
+            .filter(|(r, _)| *r == reg)
+            .map(|(_, v)| *v)
+            .collect()
+    }
+
+    fn index_of(&self, reg: u32, value: u32) -> usize {
+        self.writes.iter().position(|w| *w == (reg, value)).unwrap()
+    }
+}
+
+impl RegisterIo for Mock {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        let stored = self.regs.get(&offset).copied().unwrap_or(0);
+        Ok(match offset {
+            PMU_DMACTL if self.scrub_stuck => DMACTL_SCRUBBING,
+            PMU_CPUCTL if self.halt => CPUCTL_HALTED,
+            PMU_MAILBOX0 => self.mailbox0_after,
+            PMU_BAR0_ERROR_STATUS => self.bar0_error,
+            FB_MMU_WPR_INFO => {
+                let idx = stored & 0xf;
+                self.regs.get(&(0xdead_0000 | idx)).copied().unwrap_or(0)
+            }
+            _ => stored,
+        })
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.writes.push((offset, value));
+        self.regs.insert(offset, value);
+        Ok(())
+    }
+}
+
+#[test]
+fn gv11b_security_state_selects_image() {
+    let mut m = Mock::default();
+    m.regs.insert(FUSE_OPT_PRIV_SEC_EN, 1);
+    let s = read_security_state(&mut m).unwrap();
+    assert!(s.needs_acr());
+    assert!(!s.sec_debug_en);
+    assert_eq!(s.image(), AcrImage::Prod);
+
+    m.regs.insert(FUSE_OPT_SEC_DEBUG_EN, 1);
+    m.regs.insert(PWR_PMU_SCPCTL_STAT, 1 << 20);
+    let s = read_security_state(&mut m).unwrap();
+    assert!(s.sec_debug_en);
+    assert_eq!(s.image(), AcrImage::Dbg);
+
+    m.regs.insert(FUSE_OPT_PRIV_SEC_EN, 0);
+    m.regs.insert(PWR_PMU_SCPCTL_STAT, !(1 << 20));
+    let s = read_security_state(&mut m).unwrap();
+    assert!(!s.needs_acr());
+    assert_eq!(s.image(), AcrImage::Prod);
+}
+
+fn wpr_mock(lo: u32, hi: u32) -> Mock {
+    let mut m = Mock::default();
+    m.regs.insert(0xdead_0002, lo);
+    m.regs.insert(0xdead_0003, hi);
+    m
+}
+
+#[test]
+fn gv11b_wpr1_bounds_decode_and_validate() {
+    let mut m = wpr_mock(0x0200_000a, 0x0203_fe03);
+    let wpr = read_wpr1_bounds(&mut m).unwrap();
+    assert_eq!(m.writes_to(FB_MMU_WPR_INFO), [2, 3]);
+    assert_eq!(wpr.start, 0x2_0000_0000);
+    assert_eq!(wpr.end, 0x2_03fe_0000 + 0x2_0000);
+    assert_eq!(wpr.size(), 0x400_0000);
+
+    let mut m = wpr_mock(0x0300_0000, 0x0200_0000);
+    assert_eq!(read_wpr1_bounds(&mut m), Err(Error::InvalidWpr));
+
+    let mut m = wpr_mock(0, 0);
+    assert!(read_wpr1_bounds(&mut m).is_ok());
+
+    let mut m = wpr_mock(0x0100_0000, 0xffff_fff0);
+    assert_eq!(read_wpr1_bounds(&mut m), Err(Error::DmaOutOfRange));
+}
+
+#[test]
+fn gv11b_hs_acr_image_parses_l4t_layout() {
+    let f = acr_file();
+    let img = parse_hs_acr_image(&f).unwrap();
+    assert_eq!(img.non_sec_code_off, 0);
+    assert_eq!(img.non_sec_code_size, 0x100);
+    assert_eq!(img.app_code_off, 0x100);
+    assert_eq!(img.app_code_size, 0x2b00);
+    assert_eq!(img.data_off, 0x2c00);
+    assert_eq!(img.data_size, 0x1200);
+    assert_eq!(img.sig_patch_loc, 0x3d00);
+    assert_eq!(img.sig_size, 0x10);
+    assert_eq!(img.desc_file_offset(), DATA_OFFSET + OS_DATA);
+    assert_eq!(img.payload(&f).unwrap().len(), 0x5f00);
+}
+
+fn rejects(mutate: impl Fn(&mut Vec<u8>), want: Error) {
+    let mut f = acr_file();
+    mutate(&mut f);
+    assert_eq!(parse_hs_acr_image(&f), Err(want));
+}
+
+#[test]
+fn gv11b_hs_acr_image_rejects_malformed() {
+    rejects(
+        |f| put(f, 0, 0x1234),
+        Error::Fw(gv11b_fw::Error::InvalidMagic),
+    );
+    rejects(|f| put(f, 0x148 + 0x10, 2), Error::InvalidBounds);
+    rejects(|f| put(f, 0x11c, 0x20), Error::InvalidBounds);
+    // patch_loc pointer leaves the file.
+    rejects(|f| put(f, 0x110, 0x7000), Error::Truncated);
+    // Signature patch outside DMEM image.
+    rejects(|f| put(f, 0x140, 0x2b00), Error::InvalidBounds);
+    rejects(|f| put(f, 0x140, 0x3df8), Error::InvalidBounds);
+    // Signature source past bin_size.
+    rejects(|f| put(f, 0x144, 0x6000), Error::InvalidBounds);
+    rejects(|f| put(f, 0x10c, 0x20), Error::InvalidBounds);
+    // DMEM too small for flcn_acr_desc_v1.
+    rejects(
+        |f| {
+            put(f, 0x148 + 0x0c, 0x200);
+            put(f, 0x140, 0x2c00);
+        },
+        Error::InvalidBounds,
+    );
+    // DMEM past payload.
+    rejects(|f| put(f, 0x148 + 0x0c, 0x3400), Error::InvalidBounds);
+    // Secure code not 256-aligned (tag) / not word sized.
+    rejects(|f| put(f, 0x148 + 0x14, 0x104), Error::InvalidBounds);
+    rejects(|f| put(f, 0x148 + 0x18, 0x2afe), Error::InvalidBounds);
+    // Offset overflow.
+    rejects(|f| put(f, 0x148 + 0x14, 0xffff_ff00), Error::InvalidBounds);
+}
+
+#[test]
+fn gv11b_patch_acr_desc_v1_fields() {
+    let mut f = acr_file();
+    let img = parse_hs_acr_image(&f).unwrap();
+    let d = img.desc_file_offset();
+    for b in &mut f[d..d + ACR_DESC_V1_BYTES] {
+        *b = 0xaa;
+    }
+    patch_acr_desc_v1(&mut f, &img, 0xf_1234_5000, 0x4600).unwrap();
+    let desc = &f[d..d + ACR_DESC_V1_BYTES];
+    assert_eq!(get(desc, 0x210), 0xaaaa_aaaa, "wpr_region_id untouched");
+    assert_eq!(get(desc, 0x214), 0);
+    assert_eq!(get(desc, 0x218), 0xaaaa_aaaa, "mmu_memory_range untouched");
+    assert_eq!(get(desc, 0x21c), 1);
+    assert!(desc[0x220..0x258].iter().all(|b| *b == 0));
+    assert_eq!(get(desc, 0x258), 0x4600);
+    assert_eq!(get(desc, 0x25c), 0xaaaa_aaaa);
+    assert_eq!(get64(desc, 0x260), 0xf_1234_5000);
+    assert_eq!(get(desc, 0x268), 0xaaaa_aaaa, "vpr_desc untouched");
+    assert_eq!(
+        f[d + ACR_DESC_V1_BYTES],
+        ((OS_DATA + ACR_DESC_V1_BYTES) as u8) | 1
+    );
+
+    assert_eq!(
+        patch_acr_desc_v1(&mut f, &img, (1 << 40) - 0x1000, 0x2000),
+        Err(Error::DmaOutOfRange)
+    );
+    assert_eq!(
+        patch_acr_desc_v1(&mut f[..0x2e00], &img, 0, 1),
+        Err(Error::Truncated)
+    );
+}
+
+const BL_SIZE: usize = 0x100;
+
+struct Fw {
+    bl: Vec<u8>,
+    inst: Vec<u8>,
+    data: Vec<u8>,
+    sig: Vec<u8>,
+}
+
+fn fw_bytes(id: u8) -> Fw {
+    let mut sig = vec![id; TEGRA_LS_SIG_BYTES];
+    put(&mut sig, 0x48, 0x77);
+    put(&mut sig, 0x50, 1);
+    Fw {
+        bl: vec![0xb0 | id; BL_SIZE],
+        inst: vec![0xc0 | id; 0x1004],
+        data: vec![0xd0 | id; 0x204],
+        sig,
+    }
+}
+
+fn ls<'a>(id: LsFalcon, imem: u32, fw: &'a Fw) -> LsFalconFw<'a> {
+    LsFalconFw {
+        id,
+        desc: FalconCtxswDesc {
+            start_offset: 0,
+            size: BL_SIZE as u32,
+            imem_offset: imem,
+            entry_point: imem,
+        },
+        bootloader: &fw.bl,
+        inst: &fw.inst,
+        data: &fw.data,
+        sig: &fw.sig,
+    }
+}
+
+const WPR: Wpr1 = Wpr1 {
+    start: 0x2_0000_0000,
+    end: 0x2_0040_0000,
+};
+
+#[test]
+fn gv11b_compose_wpr_blob_layout() {
+    let (g, e) = (fw_bytes(3), fw_bytes(2));
+    let falcons = [
+        ls(LsFalcon::Gpccs, 0x3400, &g),
+        ls(LsFalcon::Fecs, 0x7e00, &e),
+    ];
+    let mut out = vec![0xeeu8; 0x5000];
+    let blob = compose_wpr_blob(&mut out, &falcons, &WPR).unwrap();
+    assert_eq!(blob.size, 0x4600);
+    assert_eq!(blob.count, 2);
+    assert!(out[0x4600..].iter().all(|b| *b == 0xee));
+
+    // wpr_header_v1[]: GPCCS, FECS, terminator.
+    assert_eq!(
+        (0..6).map(|i| get(&out, i * 4)).collect::<Vec<_>>(),
+        [3, 0x100, 0, 0, 1, 1]
+    );
+    assert_eq!(
+        (6..12).map(|i| get(&out, i * 4)).collect::<Vec<_>>(),
+        [2, 0x2600, 0, 0, 1, 1]
+    );
+    assert_eq!(get(&out, 48), WPR_HEADER_V1_TERMINATOR);
+    assert!(out[52..0x100].iter().all(|b| *b == 0));
+
+    let gp = blob.lsb[0].unwrap();
+    assert_eq!(
+        gp,
+        LsbPlacement {
+            lsb_offset: 0x100,
+            ucode_off: 0x1000,
+            ucode_size: 0x1200,
+            data_size: 0x300,
+            bl_code_size: 0x100,
+            bl_imem_off: 0x3400,
+            bl_data_off: 0x2500,
+            bl_data_size: 0x100,
+            app_code_off: 0x100,
+            app_code_size: 0x1100,
+            app_data_off: 0x1200,
+            app_data_size: 0x300,
+            flags: 1 << 3,
+        }
+    );
+    let fe = blob.lsb[1].unwrap();
+    assert_eq!(
+        (fe.lsb_offset, fe.ucode_off, fe.bl_data_off, fe.flags),
+        (0x2600, 0x3000, 0x4500, 0)
+    );
+    assert_eq!((fe.app_code_size, fe.app_data_size), (0x1004, 0x204));
+
+    // lsb_header_v1: 108-B sig, falcon_id overwritten, zero pad to 192, tail.
+    let lsb = &out[0x2600..0x2600 + LSB_HEADER_V1_BYTES];
+    assert!(lsb[..0x48].iter().all(|b| *b == 2));
+    assert_eq!(get(lsb, 0x48), 2);
+    assert_eq!(get(lsb, 0x50), 1);
+    assert!(lsb[TEGRA_LS_SIG_BYTES..LSF_SIGNATURE_V1_BYTES]
+        .iter()
+        .all(|b| *b == 0));
+    let tail: Vec<u32> = (0..12).map(|i| get(lsb, 192 + i * 4)).collect();
+    assert_eq!(
+        tail,
+        [0x3000, 0x1200, 0x300, 0x100, 0x7e00, 0x4500, 0x100, 0x100, 0x1004, 0x1200, 0x204, 0]
+    );
+    assert_eq!(get(&out, 0x100 + 0x48), 3);
+    assert_eq!(get(&out, 0x100 + 192 + 44), 8);
+
+    // [BL | inst | data] image with zero padding between segments.
+    assert!(out[0x3000..0x3100].iter().all(|b| *b == 0xb2));
+    assert!(out[0x3100..0x4104].iter().all(|b| *b == 0xc2));
+    assert!(out[0x4104..0x4200].iter().all(|b| *b == 0));
+    assert!(out[0x4200..0x4404].iter().all(|b| *b == 0xd2));
+    assert!(out[0x4404..0x4500].iter().all(|b| *b == 0));
+
+    // flcn_bl_dmem_desc_v2 (84 B) at bl_data_off, WPR-relative DMA bases.
+    let bl = &out[0x4500..0x4600];
+    assert!(bl[..0x24].iter().all(|b| *b == 0));
+    assert_eq!(get64(bl, 0x24), WPR.start + 0x3100);
+    assert_eq!(get(bl, 0x2c), 0);
+    assert_eq!(get(bl, 0x30), 0x1004);
+    assert_eq!(get(bl, 0x34), 0);
+    assert_eq!(get(bl, 0x38), 0);
+    assert_eq!(get(bl, 0x3c), 0);
+    assert_eq!(get64(bl, 0x40), WPR.start + 0x4200);
+    assert_eq!(get(bl, 0x48), 0x204);
+    assert!(bl[0x4c..].iter().all(|b| *b == 0));
+    let gbl = &out[0x2500..0x2600];
+    assert_eq!(get64(gbl, 0x24), WPR.start + 0x1100);
+    assert_eq!(get(gbl, 0x30), 0x1100);
+    assert_eq!(get64(gbl, 0x40), WPR.start + 0x2200);
+    assert_eq!(get(gbl, 0x48), 0x300);
+}
+
+#[test]
+fn gv11b_compose_wpr_blob_rejects_bad_inputs() {
+    let (g, e) = (fw_bytes(3), fw_bytes(2));
+    let mut out = vec![0u8; 0x5000];
+    let one = [ls(LsFalcon::Fecs, 0x7e00, &e)];
+    assert_eq!(compose_wpr_blob(&mut out, &one, &WPR).unwrap().size, 0x2600);
+    assert_eq!(
+        compose_wpr_blob(&mut out, &[], &WPR),
+        Err(Error::InvalidFalcons)
+    );
+
+    let dup = [ls(LsFalcon::Fecs, 0, &e), ls(LsFalcon::Fecs, 0, &g)];
+    assert_eq!(
+        compose_wpr_blob(&mut out, &dup, &WPR),
+        Err(Error::InvalidFalcons)
+    );
+
+    let three = [one[0], one[0], one[0]];
+    assert_eq!(
+        compose_wpr_blob(&mut out, &three, &WPR),
+        Err(Error::InvalidFalcons)
+    );
+
+    let mut bad = fw_bytes(2);
+    bad.sig = vec![0; LSF_SIGNATURE_V1_BYTES];
+    let f = [ls(LsFalcon::Fecs, 0, &bad)];
+    assert_eq!(
+        compose_wpr_blob(&mut out, &f, &WPR),
+        Err(Error::InvalidFalcons)
+    );
+
+    let mut bad = fw_bytes(2);
+    bad.inst.pop();
+    let f = [ls(LsFalcon::Fecs, 0, &bad)];
+    assert_eq!(
+        compose_wpr_blob(&mut out, &f, &WPR),
+        Err(Error::InvalidFalcons)
+    );
+
+    let mut bad = fw_bytes(2);
+    bad.bl.truncate(0x80);
+    let f = [ls(LsFalcon::Fecs, 0, &bad)];
+    assert_eq!(
+        compose_wpr_blob(&mut out, &f, &WPR),
+        Err(Error::InvalidFalcons)
+    );
+
+    assert_eq!(
+        compose_wpr_blob(&mut out[..0x25ff], &one, &WPR),
+        Err(Error::BufferTooSmall)
+    );
+    let small = Wpr1 {
+        start: WPR.start,
+        end: WPR.start + 0x2000,
+    };
+    assert_eq!(
+        compose_wpr_blob(&mut out, &one, &small),
+        Err(Error::InvalidWpr)
+    );
+    let inverted = Wpr1 {
+        start: WPR.end,
+        end: WPR.start,
+    };
+    assert_eq!(
+        compose_wpr_blob(&mut out, &one, &inverted),
+        Err(Error::InvalidWpr)
+    );
+    let high = Wpr1 {
+        start: (1 << 40) - 0x1000,
+        end: (1 << 40) + 0x10_0000,
+    };
+    assert_eq!(
+        compose_wpr_blob(&mut out, &one, &high),
+        Err(Error::DmaOutOfRange)
+    );
+}
+
+const NCOH_INST: PmuInstBlock = PmuInstBlock {
+    phys: 0x1_2345_6000,
+    aperture: SysAperture::SystemNoncoherent,
+};
+
+fn run(m: &mut Mock, inst: &PmuInstBlock) -> (Result<AcrStatus, Error>, u32) {
+    let f = acr_file();
+    let img = parse_hs_acr_image(&f).unwrap();
+    let mut delays = 0u32;
+    let r = run_pmu_hs_acr(m, |us| delays += us, &f, &img, inst);
+    (r, delays)
+}
+
+#[test]
+fn gv11b_run_pmu_hs_acr_boot_sequence() {
+    let mut m = Mock::pmu(0);
+    m.regs.insert(PMU_ITFEN, 0x10);
+    m.regs.insert(PMU_ENGINE, 0x100);
+    let (r, delays) = run(&mut m, &NCOH_INST);
+    let status = r.unwrap();
+    assert_eq!(status.mailbox0, 0);
+    assert_eq!(delays, RESET_HOLD_US);
+
+    assert_eq!(m.writes_to(PMU_ENGINE), [0x101, 0x100]);
+    let fbif: Vec<u32> = (0..5).map(|i| m.writes_to(0x10_ae00 + 4 * i)[0]).collect();
+    assert_eq!(fbif, [6, 0, 6, 5, 6]);
+    assert_eq!(m.writes_to(PMU_ITFEN), [0x11]);
+    assert_eq!(
+        m.writes_to(PMU_NEW_INSTBLK),
+        [0x12_3456 | 1 << 30 | 3 << 28]
+    );
+    assert_eq!(m.writes_to(PMU_IMEMC), [1 << 24, 1 << 24 | 1 << 28 | 0x100]);
+    assert_eq!(m.writes_to(PMU_IMEMT), (0..0x2c).collect::<Vec<u32>>());
+    assert_eq!(m.writes_to(PMU_IMEMD).len(), 0x2c00 / 4);
+    assert_eq!(m.writes_to(PMU_DMEMC), [1 << 24]);
+    let dmem = m.writes_to(PMU_DMEMD);
+    assert_eq!(dmem.len(), 0x1200 / 4);
+    let f = acr_file();
+    assert_eq!(dmem[0], get(&f, DATA_OFFSET + OS_DATA));
+
+    let order = [
+        m.index_of(PMU_ENGINE, 0x100),
+        m.index_of(PMU_NEW_INSTBLK, 0x12_3456 | 1 << 30 | 3 << 28),
+        m.index_of(PMU_DMEMC, 1 << 24),
+        m.index_of(PMU_MAILBOX0, ACR_MAILBOX0_SENTINEL),
+        m.index_of(PMU_DMACTL, 0),
+        m.index_of(PMU_BOOTVEC, 0),
+        m.index_of(PMU_CPUCTL, CPUCTL_STARTCPU),
+    ];
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    assert_eq!(*m.writes.last().unwrap(), (PMU_CPUCTL, CPUCTL_STARTCPU));
+}
+
+#[test]
+fn gv11b_run_pmu_hs_acr_coherent_aperture() {
+    let mut m = Mock::pmu(0);
+    let inst = PmuInstBlock {
+        phys: 0xff_ffff_f000,
+        aperture: SysAperture::SystemCoherent,
+    };
+    assert!(run(&mut m, &inst).0.is_ok());
+    let fbif: Vec<u32> = (0..5).map(|i| m.writes_to(0x10_ae00 + 4 * i)[0]).collect();
+    assert_eq!(fbif, [5, 0, 5, 5, 6]);
+    assert_eq!(
+        m.writes_to(PMU_NEW_INSTBLK),
+        [0x0fff_ffff | 1 << 30 | 2 << 28]
+    );
+}
+
+#[test]
+fn gv11b_run_pmu_hs_acr_failures() {
+    let mut m = Mock::pmu(0x12);
+    m.regs.insert(PMU_MAILBOX1, 0x34);
+    m.regs.insert(PMU_ECC_STATUS, 0x56);
+    let status = AcrStatus {
+        mailbox0: 0x12,
+        mailbox1: 0,
+        bar0_error: 0,
+        ecc_status: 0x56,
+    };
+    assert_eq!(run(&mut m, &NCOH_INST).0, Err(Error::AcrFailed(status)));
+
+    let mut m = Mock::pmu(0);
+    m.bar0_error = 0x1;
+    assert!(matches!(
+        run(&mut m, &NCOH_INST).0,
+        Err(Error::AcrFailed(_))
+    ));
+
+    let mut m = Mock::pmu(0);
+    m.halt = false;
+    let (r, delays) = run(&mut m, &NCOH_INST);
+    assert_eq!(r, Err(Error::HaltTimeout));
+    assert_eq!(delays, RESET_HOLD_US + HALT_POLLS * POLL_STEP_US);
+
+    let mut m = Mock::pmu(0);
+    m.scrub_stuck = true;
+    let (r, delays) = run(&mut m, &NCOH_INST);
+    assert_eq!(r, Err(Error::ScrubTimeout));
+    assert_eq!(delays, RESET_HOLD_US + SCRUB_POLLS * POLL_STEP_US);
+    assert!(m.writes_to(PMU_CPUCTL).is_empty());
+
+    let mut m = Mock::pmu(0);
+    m.regs.insert(PMU_HWCFG, 0x2b | (0x40 << 9));
+    assert_eq!(run(&mut m, &NCOH_INST).0, Err(Error::ImemTooSmall));
+    m.regs.insert(PMU_HWCFG, 0x2c | (0x11 << 9));
+    assert_eq!(run(&mut m, &NCOH_INST).0, Err(Error::DmemTooSmall));
+    assert!(m.writes_to(PMU_IMEMC).is_empty());
+
+    let mut m = Mock::pmu(0);
+    let unaligned = PmuInstBlock {
+        phys: 0x1_0000_0800,
+        ..NCOH_INST
+    };
+    assert_eq!(run(&mut m, &unaligned).0, Err(Error::InvalidBounds));
+    let high = PmuInstBlock {
+        phys: 1 << 40,
+        ..NCOH_INST
+    };
+    assert_eq!(run(&mut m, &high).0, Err(Error::DmaOutOfRange));
+    assert!(m.writes_to(PMU_IMEMC).is_empty());
+}

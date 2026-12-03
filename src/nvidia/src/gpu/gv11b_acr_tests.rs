@@ -244,6 +244,8 @@ fn gv11b_hs_acr_image_rejects_malformed() {
     rejects(|f| put(f, 0x148 + 0x18, 0x2afe), Error::InvalidBounds);
     // Offset overflow.
     rejects(|f| put(f, 0x148 + 0x14, 0xffff_ff00), Error::InvalidBounds);
+    // Overlapping block-padded IMEM segments.
+    rejects(|f| put(f, 0x148 + 0x04, 0x104), Error::InvalidBounds);
 }
 
 #[test]
@@ -592,6 +594,34 @@ fn gv11b_hs_acr_signature_patching_prod_and_dbg() {
     assert_eq!(
         &dmem[slot_word..slot_word + 4],
         &[0xdddd_0000, 0xdddd_0001, 0xdddd_0002, 0xdddd_0003]
+    );
+}
+
+#[test]
+fn gv11b_hs_acr_honors_nonzero_and_gapped_imem_offsets() {
+    let mut f = acr_file();
+    // Place non_sec_code at 0x100 (0x100 B) and secure app_code at 0x300 (0x2900 B).
+    put(&mut f, 0x148, 0x100);
+    put(&mut f, 0x148 + 0x14, 0x300);
+    put(&mut f, 0x148 + 0x18, 0x2900);
+    let img = parse_hs_acr_image(&f).unwrap();
+
+    let mut m = Mock::pmu(0);
+    // Exact fit: 0x300 + 0x2900 = 0x2c00 (0x2c blocks).
+    m.regs.insert(PMU_HWCFG, 0x2c | (0x40 << 9));
+    assert!(run_pmu_hs_acr(&mut m, |_| {}, &f, &img, AcrImage::Prod, &NCOH_INST).is_ok());
+    assert_eq!(
+        m.writes_to(PMU_IMEMC),
+        [1 << 24 | 0x100, 1 << 24 | 1 << 28 | 0x300]
+    );
+
+    // Declared app_code end (0x2c00) exceeds IMEM capacity (0x2b00), even though
+    // packed segment sizes (0x100 + 0x2900 = 0x2a00) would have fit.
+    let mut m = Mock::pmu(0);
+    m.regs.insert(PMU_HWCFG, 0x2b | (0x40 << 9));
+    assert_eq!(
+        run_pmu_hs_acr(&mut m, |_| {}, &f, &img, AcrImage::Prod, &NCOH_INST),
+        Err(Error::ImemTooSmall)
     );
 }
 

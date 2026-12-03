@@ -348,6 +348,11 @@ fn check_load_layout(img: &HsAcrImage) -> Result<(), Error> {
     {
         return Err(Error::InvalidBounds);
     }
+    let non_sec_end = add(img.non_sec_code_off, align(img.non_sec_code_size, BLOCK)?)?;
+    let app_end = add(img.app_code_off, align(img.app_code_size, BLOCK)?)?;
+    if non_sec_end > img.app_code_off && app_end > img.non_sec_code_off {
+        return Err(Error::InvalidBounds);
+    }
     Ok(())
 }
 
@@ -757,7 +762,7 @@ fn load_imem<R: RegisterIo>(
     bytes: &[u8],
 ) -> Result<(), Error> {
     let sec = if secure { IMEMC_SECURE } else { 0 };
-    io.write32(PMU_IMEMC, MEMC_AINCW | sec | dst)?;
+    io.write32(PMU_IMEMC, MEMC_AINCW | sec | (dst & 0xffff))?;
     for (tag, block) in (tag..).zip(bytes.chunks(BLOCK as usize)) {
         io.write32(PMU_IMEMT, tag)?;
         write_words(io, PMU_IMEMD, block)?;
@@ -770,13 +775,12 @@ fn load_imem<R: RegisterIo>(
 
 fn check_hwcfg<R: RegisterIo>(io: &mut R, img: &HsAcrImage) -> Result<(), Error> {
     let hwcfg = io.read32(PMU_HWCFG)?;
-    let imem = (hwcfg & 0x1ff) * BLOCK;
+    // `PMU_IMEMC` destination address field is 16-bit (`[15:0]`, 64 KiB).
+    let imem = ((hwcfg & 0x1ff) * BLOCK).min(0x1_0000);
     let dmem = ((hwcfg >> 9) & 0x1ff) * BLOCK;
-    let need = add(
-        align(img.non_sec_code_size, BLOCK)?,
-        align(img.app_code_size, BLOCK)?,
-    )?;
-    if need > imem {
+    let non_sec_end = add(img.non_sec_code_off, align(img.non_sec_code_size, BLOCK)?)?;
+    let sec_end = add(img.app_code_off, align(img.app_code_size, BLOCK)?)?;
+    if non_sec_end > imem || sec_end > imem {
         return Err(Error::ImemTooSmall);
     }
     if img.data_size > dmem {
@@ -829,9 +833,14 @@ fn load_hs_image<R: RegisterIo>(
         .sig_patch_loc
         .checked_sub(img.data_off)
         .ok_or(Error::InvalidBounds)? as usize;
-    load_imem(io, 0, img.non_sec_code_off / BLOCK, false, nmem)?;
-    let secure_dst = align(img.non_sec_code_size, BLOCK)?;
-    load_imem(io, secure_dst, img.app_code_off / BLOCK, true, imem)?;
+    load_imem(
+        io,
+        img.non_sec_code_off,
+        img.non_sec_code_off / BLOCK,
+        false,
+        nmem,
+    )?;
+    load_imem(io, img.app_code_off, img.app_code_off / BLOCK, true, imem)?;
     io.write32(PMU_DMEMC, MEMC_AINCW)?;
     write_dmem_patched(io, dmem, patch_off, sig)
 }

@@ -527,7 +527,8 @@ fn check_falcons(falcons: &[LsFalconFw<'_>]) -> Result<(), Error> {
     for fw in falcons {
         if fw.sig.len() != TEGRA_LS_SIG_BYTES
             || fw.bootloader.len() != fw.desc.size as usize
-            || !is_words_len(fw.inst)
+            || fw.inst.is_empty()
+            || u32::try_from(fw.inst.len()).is_err()
             || !is_words_len(fw.data)
         {
             return Err(Error::InvalidFalcons);

@@ -114,6 +114,8 @@ struct device {
     dma_addr_t mock_inst_dma;
     void *mock_scratch_cpus[3];
     dma_addr_t mock_scratch_dmas[3];
+    void *mock_blob_cpu;
+    dma_addr_t mock_blob_dma;
     int mock_inst_allocs;
     int mock_inst_frees;
 };
@@ -153,7 +155,16 @@ static void *dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma
     int live;
 
     (void)gfp;
-    if (!dev || !dma_handle || size > NV_RS_GV11B_INST_BLOCK_BYTES)
+    if (!dev || !dma_handle)
+        return NULL;
+    if (size == NV_RS_GV11B_WPR_BLOB_BYTES) {
+        if (!dev->mock_blob_cpu)
+            return NULL;
+        *dma_handle = dev->mock_blob_dma;
+        dev->mock_inst_allocs++;
+        return dev->mock_blob_cpu;
+    }
+    if (size > NV_RS_GV11B_INST_BLOCK_BYTES)
         return NULL;
     live = dev->mock_inst_allocs - dev->mock_inst_frees;
     if (live == 0) {
@@ -177,6 +188,7 @@ static void dma_free_coherent(struct device *dev, size_t size, void *cpu_addr, d
     if (dev && cpu_addr && dev->mock_inst_frees < dev->mock_inst_allocs)
         dev->mock_inst_frees++;
 }
+#define wmb() ((void)0)
 struct nv_rs_mock_irq_slot {
     bool active;
     int irq;
@@ -631,14 +643,38 @@ static int nv_rs_gv11b_acr_probe(void *ctx,
     if (out_wpr_end) *out_wpr_end = end;
     return 0;
 }
+static int nv_rs_gv11b_compose_wpr_blob(const u8 *fecs, size_t fecs_len,
+                                        const u8 *fecs_sig, size_t fecs_sig_len,
+                                        const u8 *gpccs, size_t gpccs_len,
+                                        const u8 *gpccs_sig, size_t gpccs_sig_len,
+                                        const u8 *netlist, size_t netlist_len,
+                                        u64 wpr_start, u64 wpr_end,
+                                        u8 *out_blob, size_t out_cap,
+                                        u32 *out_blob_size)
+{
+    if (!fecs || fecs_len < 528U || !fecs_sig || fecs_sig_len != 108U ||
+        !gpccs || gpccs_len < 528U || !gpccs_sig || gpccs_sig_len != 108U ||
+        !netlist || netlist_len < 8U || !out_blob || out_cap < 0x2000U ||
+        !out_blob_size || wpr_start == 0ULL || wpr_start >= wpr_end)
+        return -EINVAL;
+    if (nv_rs_mock_rd32_le(netlist + 4) < 4U)
+        return -EINVAL;
+    memset(out_blob, 0, 0x2000U);
+    out_blob[0] = 3U;
+    out_blob[24] = 2U;
+    *out_blob_size = 0x2000U;
+    return 0;
+}
 static int nv_rs_gv11b_acr_run_pmu(void *ctx,
                                    int (*read_fn)(void *, u32, u32 *),
                                    int (*write_fn)(void *, u32, u32),
                                    void (*delay_fn)(u32),
                                    u8 *acr_mut, size_t acr_len,
                                    u64 wpr_start, u64 wpr_end,
-                                   u64 inst_dma, u8 coherent, u8 use_dbg,
-                                   u32 *out_mailbox0, u32 *out_ecc)
+                                   u64 inst_dma, u64 blob_dma, u32 blob_size,
+                                   u8 coherent, u8 use_dbg,
+                                   u32 *out_mailbox0, u32 *out_mailbox1,
+                                   u32 *out_bar0_err, u32 *out_ecc)
 {
     u32 mb0 = 0, ecc = 0;
     int rc;
@@ -647,10 +683,13 @@ static int nv_rs_gv11b_acr_run_pmu(void *ctx,
     (void)use_dbg;
     if (!read_fn || !write_fn || !delay_fn || !acr_mut || acr_len < 24U) return -EINVAL;
     if (wpr_start == 0ULL || wpr_start >= wpr_end || (inst_dma & 255ULL)) return -EINVAL;
+    if (blob_dma == 0ULL || blob_size == 0U || (blob_dma >> 40)) return -EINVAL;
     delay_fn(1U);
     if ((rc = read_fn(ctx, 0x10a040U, &mb0)) < 0) return rc;
     if ((rc = read_fn(ctx, 0x10a6b0U, &ecc)) < 0) return rc;
     if (out_mailbox0) *out_mailbox0 = mb0;
+    if (out_mailbox1) *out_mailbox1 = 0U;
+    if (out_bar0_err) *out_bar0_err = 0U;
     if (out_ecc) *out_ecc = ecc;
     return (mb0 == 0U && (ecc & 0x300U) == 0U) ? 0 : -EIO;
 }
@@ -729,14 +768,24 @@ extern int nv_rs_gv11b_acr_probe(void *ctx,
                                  int (*write_fn)(void *, u32, u32),
                                  u8 *out_priv_sec, u8 *out_sec_debug,
                                  u64 *out_wpr_start, u64 *out_wpr_end);
+extern int nv_rs_gv11b_compose_wpr_blob(const u8 *fecs, size_t fecs_len,
+                                        const u8 *fecs_sig, size_t fecs_sig_len,
+                                        const u8 *gpccs, size_t gpccs_len,
+                                        const u8 *gpccs_sig, size_t gpccs_sig_len,
+                                        const u8 *netlist, size_t netlist_len,
+                                        u64 wpr_start, u64 wpr_end,
+                                        u8 *out_blob, size_t out_cap,
+                                        u32 *out_blob_size);
 extern int nv_rs_gv11b_acr_run_pmu(void *ctx,
                                    int (*read_fn)(void *, u32, u32 *),
                                    int (*write_fn)(void *, u32, u32),
                                    void (*delay_fn)(u32),
                                    u8 *acr_mut, size_t acr_len,
                                    u64 wpr_start, u64 wpr_end,
-                                   u64 inst_dma, u8 coherent, u8 use_dbg,
-                                   u32 *out_mailbox0, u32 *out_ecc);
+                                   u64 inst_dma, u64 blob_dma, u32 blob_size,
+                                   u8 coherent, u8 use_dbg,
+                                   u32 *out_mailbox0, u32 *out_mailbox1,
+                                   u32 *out_bar0_err, u32 *out_ecc);
 extern int nv_rs_gv11b_gr_bringup(void *ctx,
                                   int (*read_fn)(void *, u32, u32 *),
                                   int (*write_fn)(void *, u32, u32),
@@ -827,8 +876,13 @@ struct nv_rs_platform_gpu {
     u8 sec_debug_en;
     u64 wpr1_start;
     u64 wpr1_end;
+    void *acr_blob_cpu;
+    dma_addr_t acr_blob_dma;
+    u32 acr_blob_size;
     bool acr_ran;
     u32 acr_mailbox0;
+    u32 acr_mailbox1;
+    u32 acr_bar0_err;
     u32 acr_ecc_status;
     bool gr_ready;
     u8 gr_ecc_enabled;
@@ -898,6 +952,7 @@ static void nv_rs_platform_quiesce(struct nv_rs_platform_gpu *g)
     dev = &g->pdev->dev;
 
     nv_rs_platform_irq_unregister(g);
+    nv_rs_platform_free_acr_blob(g);
     nv_rs_platform_free_fb_scratch(g);
     nv_rs_platform_free_inst_block(g);
     nv_rs_platform_release_gv11b_fw(g);
@@ -1367,11 +1422,25 @@ fail:
     return err;
 }
 
+void nv_rs_platform_free_acr_blob(struct nv_rs_platform_gpu *g)
+{
+    if (!g || !g->pdev)
+        return;
+    if (g->acr_blob_cpu) {
+        dma_free_coherent(&g->pdev->dev, NV_RS_GV11B_WPR_BLOB_BYTES,
+                          g->acr_blob_cpu, g->acr_blob_dma);
+        g->acr_blob_cpu = NULL;
+    }
+    g->acr_blob_dma = 0;
+    g->acr_blob_size = 0;
+    g->acr_ran = false;
+}
+
 int nv_rs_platform_acr_bringup(struct nv_rs_platform_gpu *g)
 {
     u8 *acr_mut;
     size_t acr_len;
-    u32 mb0 = 0U, ecc = 0U;
+    u32 pmc_en = 0U, mb0 = 0U, mb1 = 0U, bar0_err = 0U, ecc = 0U, need_en;
     int err;
 
     if (!g || !g->pdev)
@@ -1385,23 +1454,76 @@ int nv_rs_platform_acr_bringup(struct nv_rs_platform_gpu *g)
         g->acr_ran = false;
         return 0;
     }
-    if (!g->fw_loaded || !g->fw_blobs[0] || !g->fw_blobs[0]->data || !g->fw_blobs[0]->size)
+    if (!g->fw_loaded || !g->fw_blobs[0] || !g->fw_blobs[5] || !g->fw_blobs[6] ||
+        !g->fw_blobs[7] || !g->fw_blobs[8] || !g->fw_blobs[9])
         return -EINVAL;
+    need_en = NV_RS_PMC_ENABLE_PFIFO_BIT | NV_RS_PMC_ENABLE_PGRAPH_BIT;
+    err = nv_rs_platform_read32(g, NV_RS_PMC_ENABLE_OFF, &pmc_en);
+    if (err < 0)
+        return err;
+    if ((pmc_en & need_en) != need_en) {
+        u32 next_en = pmc_en | need_en;
+        err = nv_rs_platform_write32(g, NV_RS_PMC_ENABLE_OFF, next_en);
+        if (err < 0)
+            return err;
+        udelay(20);
+        (void)nv_rs_platform_read32(g, NV_RS_PMC_ENABLE_OFF, &next_en);
+        dev_info(&g->pdev->dev,
+                 "nvidia_rs: GV11B PMC_ENABLE 0x%08x -> 0x%08x\n",
+                 pmc_en, next_en);
+    }
+    if (!g->acr_blob_cpu) {
+        g->acr_blob_cpu = dma_alloc_coherent(&g->pdev->dev, NV_RS_GV11B_WPR_BLOB_BYTES,
+                                             &g->acr_blob_dma, GFP_KERNEL);
+        if (!g->acr_blob_cpu)
+            return -ENOMEM;
+    }
+    err = nv_rs_gv11b_compose_wpr_blob(
+        g->fw_blobs[5]->data, g->fw_blobs[5]->size,
+        g->fw_blobs[6]->data, g->fw_blobs[6]->size,
+        g->fw_blobs[7]->data, g->fw_blobs[7]->size,
+        g->fw_blobs[8]->data, g->fw_blobs[8]->size,
+        g->fw_blobs[9]->data, g->fw_blobs[9]->size,
+        g->wpr1_start, g->wpr1_end,
+        (u8 *)g->acr_blob_cpu, NV_RS_GV11B_WPR_BLOB_BYTES, &g->acr_blob_size);
+    if (err < 0) {
+        dev_err(&g->pdev->dev,
+                "nvidia_rs: GV11B compose_wpr_blob failed err=%d wpr=0x%llx..0x%llx\n",
+                err, (unsigned long long)g->wpr1_start, (unsigned long long)g->wpr1_end);
+        nv_rs_platform_free_acr_blob(g);
+        return err;
+    }
+    wmb();
     acr_len = g->fw_blobs[0]->size;
     acr_mut = kvzalloc(acr_len, GFP_KERNEL);
-    if (!acr_mut)
+    if (!acr_mut) {
+        nv_rs_platform_free_acr_blob(g);
         return -ENOMEM;
+    }
     memcpy(acr_mut, g->fw_blobs[0]->data, acr_len);
     err = nv_rs_gv11b_acr_run_pmu(g, nv_rs_platform_cb_read32, nv_rs_platform_cb_write32,
                                   nv_rs_platform_cb_delay_us, acr_mut, acr_len,
                                   g->wpr1_start, g->wpr1_end, (u64)g->inst_dma,
-                                  1U, g->sec_debug_en, &mb0, &ecc);
+                                  (u64)g->acr_blob_dma, g->acr_blob_size,
+                                  1U, g->sec_debug_en, &mb0, &mb1, &bar0_err, &ecc);
     kvfree(acr_mut);
     g->acr_mailbox0 = mb0;
+    g->acr_mailbox1 = mb1;
+    g->acr_bar0_err = bar0_err;
     g->acr_ecc_status = ecc;
-    if (err < 0)
+    if (err < 0) {
+        dev_err(&g->pdev->dev,
+                "nvidia_rs: GV11B PMU HS ACR failed err=%d blob_dma=0x%llx blob_sz=%u dbg=%u mb0=0x%08x mb1=0x%08x bar0_err=0x%08x ecc=0x%08x\n",
+                err, (unsigned long long)g->acr_blob_dma, g->acr_blob_size,
+                g->sec_debug_en, mb0, mb1, bar0_err, ecc);
+        nv_rs_platform_free_acr_blob(g);
         return err;
+    }
     g->acr_ran = true;
+    dev_info(&g->pdev->dev,
+             "nvidia_rs: GV11B PMU HS ACR OK blob_dma=0x%llx blob_sz=%u dbg=%u mb0=0x%08x mb1=0x%08x bar0_err=0x%08x ecc=0x%08x\n",
+             (unsigned long long)g->acr_blob_dma, g->acr_blob_size,
+             g->sec_debug_en, mb0, mb1, bar0_err, ecc);
     return 0;
 }
 
@@ -1419,8 +1541,12 @@ int nv_rs_platform_gr_bringup(struct nv_rs_platform_gpu *g)
                                  nv_rs_platform_cb_delay_us,
                                  g->acr_ran ? 1U : 0U, 0U, 0xfU,
                                  &img_sz, &ecc_en, g->gr_ecc_status);
-    if (err < 0)
+    if (err < 0) {
+        dev_err(&g->pdev->dev,
+                "nvidia_rs: GV11B GR bringup failed err=%d acr=%u\n",
+                err, g->acr_ran ? 1U : 0U);
         return err;
+    }
     g->gr_image_size = img_sz;
     g->gr_ecc_enabled = ecc_en;
     g->gr_ready = true;
@@ -1653,12 +1779,13 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
             goto fail_bringup;
     }
     dev_info(dev,
-             "nvidia_rs: GV11B platform probe boot0=0x%08x boot42=0x%08x dma=%u-bit irq=%d bringup=%u fw=%u bar2=0x%08x hwmon=%u fb=%u priv=%u dbg=%u wpr1=0x%llx..0x%llx acr=%u gr=%u ecc=%u\n",
+             "nvidia_rs: GV11B platform probe boot0=0x%08x boot42=0x%08x dma=%u-bit irq=%d bringup=%u fw=%u bar2=0x%08x hwmon=%u fb=%u priv=%u dbg=%u wpr1=0x%llx..0x%llx blob_sz=%u acr=%u gr=%u img_sz=%u ecc=%u\n",
              g->boot0, g->boot42, g->dma_bits, g->irq_stall, tegra_gv11b_bringup,
              g->fw_loaded ? 1U : 0U, g->bar2_block_reg, g->hwmon_registered ? 1U : 0U,
              g->fb_ready ? 1U : 0U, g->priv_sec_en, g->sec_debug_en,
              (unsigned long long)g->wpr1_start, (unsigned long long)g->wpr1_end,
-             g->acr_ran ? 1U : 0U, g->gr_ready ? 1U : 0U, g->gr_ecc_enabled);
+             g->acr_blob_size, g->acr_ran ? 1U : 0U, g->gr_ready ? 1U : 0U,
+             g->gr_image_size, g->gr_ecc_enabled);
     return 0;
 
 fail_bringup:

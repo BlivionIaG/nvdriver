@@ -455,10 +455,21 @@ int main(void) {
         {
             u32 *big_bar0 = (u32 *)calloc(0x420000U / 4U, sizeof(u32));
             u8 scratch_pages[3][4096];
+            static u8 blob_buf[NV_RS_GV11B_WPR_BLOB_BYTES];
+            static u8 net4_buf[64];
             void *saved_bar0 = pdev.mmio_bar0;
             resource_size_t saved_end = pdev.res[0].end;
+            const struct firmware *saved_net = fw_objs[9].data ? &fw_objs[9] : NULL;
+            struct firmware net4_fw = { .size = sizeof(net4_buf), .data = net4_buf };
 
+            (void)saved_net;
             assert(big_bar0 != NULL);
+            put32(net4_buf, 0x04, 4U);
+            for (i = 0; i < 4U; i++) {
+                put32(net4_buf, 8U + i * 12U, i);
+                put32(net4_buf, 8U + i * 12U + 4U, 4U);
+                put32(net4_buf, 8U + i * 12U + 8U, 56U);
+            }
             memcpy(big_bar0, bar0, sizeof(bar0));
             /* NV_PBUS_BAR2_BLOCK (0x1714), FB_MMU_CTRL PRI FIFO space+empty (0x100c80), fuses/GR */
             big_bar0[0x100c80U / 4U] = (1U << 16) | (1U << 15);
@@ -473,6 +484,8 @@ int main(void) {
             pdev.dev.mock_scratch_dmas[0] = 0x123451000ULL;
             pdev.dev.mock_scratch_dmas[1] = 0x123452000ULL;
             pdev.dev.mock_scratch_dmas[2] = 0x123453000ULL;
+            pdev.dev.mock_blob_cpu = blob_buf;
+            pdev.dev.mock_blob_dma = 0x123460000ULL;
 
             /* Case A: WPR1 absent -> Stage 3 succeeds, Stage 4 warns & skips safely, Stage 5 runs deltas+ECC read. */
             nv_rs_mock_wpr_info_lo = 0U;
@@ -491,16 +504,23 @@ int main(void) {
             assert(nv_rs_mock_kv_allocs == nv_rs_mock_kv_frees);
             assert(!nv_rs_mock_gpu_in_use);
 
-            /* Case B: Valid 128 KiB aligned WPR1 -> Stage 4 runs ACR, Stage 5 starts FECS and reads image size. */
+            /* Case B: Valid 128 KiB aligned WPR1 -> Stage 4 enables PGRAPH+PFIFO, composes blob, runs ACR, Stage 5 starts FECS. */
+            nv_rs_mock_fw_table[9] = &net4_fw;
             nv_rs_mock_wpr_info_lo = 0x00100002U; /* 0x10000000 */
             nv_rs_mock_wpr_info_hi = 0x00101e03U; /* 0x10200000 */
+            big_bar0[0x200U / 4U] = 0U;
             big_bar0[0x100cb8U / 4U] = 0U;
             assert(nv_rs_platform_probe(&pdev) == 0);
             g = (struct nv_rs_platform_gpu *)platform_get_drvdata(&pdev);
             assert(g != NULL && g->wpr1_start == 0x10000000ULL && g->wpr1_end == 0x10200000ULL);
-            assert(g->acr_ran && g->gr_ready && g->gr_image_size == 0x2000U);
+            assert((big_bar0[0x200U / 4U] & (NV_RS_PMC_ENABLE_PFIFO_BIT | NV_RS_PMC_ENABLE_PGRAPH_BIT)) ==
+                   (NV_RS_PMC_ENABLE_PFIFO_BIT | NV_RS_PMC_ENABLE_PGRAPH_BIT));
+            assert(g->acr_ran && g->acr_blob_size == 0x2000U && blob_buf[0] == 3U && blob_buf[24] == 2U);
+            assert(g->gr_ready && g->gr_image_size == 0x2000U);
+            assert(pdev.dev.mock_inst_allocs - pdev.dev.mock_inst_frees == 5);
             assert(!nv_rs_mock_acr_in_use);
             nv_rs_platform_remove(&pdev);
+            nv_rs_mock_fw_table[9] = &fw_objs[9];
             assert(pdev.dev.mock_inst_allocs == pdev.dev.mock_inst_frees);
             assert(nv_rs_mock_kv_allocs == nv_rs_mock_kv_frees);
             assert(!nv_rs_mock_gpu_in_use);

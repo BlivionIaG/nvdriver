@@ -4,7 +4,7 @@ use core::{ffi::c_void, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
     gpu::{
-        gr_golden, gv11b_acr, gv11b_dvfs,
+        gr_golden, gr_netlist, gv11b_acr, gv11b_dvfs,
         gv11b_fb::{self, Gv11bFbSysmem},
         gv11b_fw, gv11b_gr, registers,
     },
@@ -16,6 +16,10 @@ const EIO: i32 = -5;
 const ETIMEDOUT: i32 = -110;
 const GV11B_WPR_ALIGN: u64 = 128 * 1024;
 const GV11B_DMA_LIMIT: u64 = 1u64 << 40;
+const NETLIST_REGION_FECS_DATA: u32 = 0;
+const NETLIST_REGION_FECS_INST: u32 = 1;
+const NETLIST_REGION_GPCCS_DATA: u32 = 2;
+const NETLIST_REGION_GPCCS_INST: u32 = 3;
 
 type RegReadFn = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
 type RegWriteFn = unsafe extern "C" fn(*mut c_void, u32, u32) -> i32;
@@ -369,7 +373,7 @@ pub unsafe extern "C" fn nv_rs_gv11b_acr_probe(
             out_priv_sec.write(u8::from(sec.priv_sec_en));
         }
         if !out_sec_debug.is_null() {
-            out_sec_debug.write(u8::from(sec.sec_debug_en));
+            out_sec_debug.write(u8::from(sec.debug_mode));
         }
     }
     let (wpr_start, wpr_end) = match gv11b_acr::read_wpr1_bounds(&mut io) {
@@ -388,6 +392,103 @@ pub unsafe extern "C" fn nv_rs_gv11b_acr_probe(
     0
 }
 
+fn extract_ls_falcon<'a>(
+    id: gv11b_acr::LsFalcon,
+    fw_bytes: &'a [u8],
+    sig_bytes: &'a [u8],
+    net: &gr_netlist::Netlist<'a>,
+    inst_id: u32,
+    data_id: u32,
+) -> Result<gv11b_acr::LsFalconFw<'a>, i32> {
+    let desc = gv11b_fw::parse_falcon_desc(fw_bytes).map_err(|_| EINVAL)?;
+    let bl_off = gv11b_fw::FALCON_CTXSW_DESC_HDR_BYTES
+        .checked_add(desc.start_offset as usize)
+        .ok_or(EINVAL)?;
+    let bl_end = bl_off.checked_add(desc.size as usize).ok_or(EINVAL)?;
+    let bootloader = fw_bytes.get(bl_off..bl_end).ok_or(EINVAL)?;
+    let inst = net.get(inst_id).ok_or(EINVAL)?.bytes;
+    let data = net.get(data_id).ok_or(EINVAL)?.bytes;
+    Ok(gv11b_acr::LsFalconFw {
+        id,
+        desc,
+        bootloader,
+        inst,
+        data,
+        sig: sig_bytes,
+    })
+}
+
+/// Composes the non-WPR LS falcon blob (`[GPCCS, FECS]`) directly into caller-owned DMA memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gv11b_compose_wpr_blob(
+    fecs_bytes: *const u8,
+    fecs_len: usize,
+    fecs_sig_bytes: *const u8,
+    fecs_sig_len: usize,
+    gpccs_bytes: *const u8,
+    gpccs_len: usize,
+    gpccs_sig_bytes: *const u8,
+    gpccs_sig_len: usize,
+    netlist_bytes: *const u8,
+    netlist_len: usize,
+    wpr_start: u64,
+    wpr_end: u64,
+    out_blob: *mut u8,
+    out_cap: usize,
+    out_blob_size: *mut u32,
+) -> i32 {
+    if out_blob_size.is_null() || !out_blob_size.is_aligned() {
+        return EINVAL;
+    }
+    let (Some(fecs_sl), Some(fecs_sig), Some(gpccs_sl), Some(gpccs_sig), Some(net_sl), Some(dst)) = (unsafe {
+        byte_slice(fecs_bytes, fecs_len)
+            .zip(byte_slice(fecs_sig_bytes, fecs_sig_len))
+            .zip(byte_slice(gpccs_bytes, gpccs_len))
+            .zip(byte_slice(gpccs_sig_bytes, gpccs_sig_len))
+            .zip(byte_slice(netlist_bytes, netlist_len))
+            .zip(byte_slice_mut(out_blob, out_cap))
+            .map(|(((((a, b), c), d), e), f)| (a, b, c, d, e, f))
+    }) else {
+        return EINVAL;
+    };
+    let Ok(net) = gv11b_fw::parse_netlist(net_sl) else {
+        return EINVAL;
+    };
+    let Ok(gpccs) = extract_ls_falcon(
+        gv11b_acr::LsFalcon::Gpccs,
+        gpccs_sl,
+        gpccs_sig,
+        &net,
+        NETLIST_REGION_GPCCS_INST,
+        NETLIST_REGION_GPCCS_DATA,
+    ) else {
+        return EINVAL;
+    };
+    let Ok(fecs) = extract_ls_falcon(
+        gv11b_acr::LsFalcon::Fecs,
+        fecs_sl,
+        fecs_sig,
+        &net,
+        NETLIST_REGION_FECS_INST,
+        NETLIST_REGION_FECS_DATA,
+    ) else {
+        return EINVAL;
+    };
+    let falcons = [gpccs, fecs];
+    let wpr = gv11b_acr::Wpr1 {
+        start: wpr_start,
+        end: wpr_end,
+    };
+    let blob = match gv11b_acr::compose_wpr_blob(dst, &falcons, &wpr) {
+        Ok(b) => b,
+        Err(e) => return acr_err_to_errno(e, 0),
+    };
+    unsafe {
+        out_blob_size.write(blob.size);
+    }
+    0
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gv11b_acr_run_pmu(
     ctx: *mut c_void,
@@ -399,12 +500,20 @@ pub unsafe extern "C" fn nv_rs_gv11b_acr_run_pmu(
     wpr_start: u64,
     wpr_end: u64,
     inst_dma: u64,
+    blob_dma: u64,
+    blob_size: u32,
     coherent: u8,
     use_dbg: u8,
     out_mailbox0: *mut u32,
+    out_mailbox1: *mut u32,
+    out_bar0_err: *mut u32,
     out_ecc: *mut u32,
 ) -> i32 {
-    if !valid_opt_out(out_mailbox0) || !valid_opt_out(out_ecc) {
+    if !valid_opt_out(out_mailbox0)
+        || !valid_opt_out(out_mailbox1)
+        || !valid_opt_out(out_bar0_err)
+        || !valid_opt_out(out_ecc)
+    {
         return EINVAL;
     }
     let (Some(rf), Some(wf), Some(df)) = (read_fn, write_fn, delay_us) else {
@@ -414,6 +523,7 @@ pub unsafe extern "C" fn nv_rs_gv11b_acr_run_pmu(
         || wpr_start >= wpr_end
         || wpr_end > GV11B_DMA_LIMIT
         || ((wpr_start | wpr_end) & (GV11B_WPR_ALIGN - 1)) != 0
+        || blob_size == 0
     {
         return EINVAL;
     }
@@ -429,6 +539,9 @@ pub unsafe extern "C" fn nv_rs_gv11b_acr_run_pmu(
     } else {
         gv11b_acr::AcrImage::Prod
     };
+    if let Err(e) = gv11b_acr::patch_acr_desc_v1(acr_slice, &img, blob_dma, blob_size) {
+        return acr_err_to_errno(e, 0);
+    }
     if let Err(e) = gv11b_acr::patch_hs_signature(acr_slice, &img, image) {
         return acr_err_to_errno(e, 0);
     }
@@ -441,27 +554,27 @@ pub unsafe extern "C" fn nv_rs_gv11b_acr_run_pmu(
         },
     };
     let mut io = CbRegIo::new(ctx, rf, wf, Some(df));
+    let write_status = |st: gv11b_acr::AcrStatus| unsafe {
+        if !out_mailbox0.is_null() {
+            out_mailbox0.write(st.mailbox0);
+        }
+        if !out_mailbox1.is_null() {
+            out_mailbox1.write(st.mailbox1);
+        }
+        if !out_bar0_err.is_null() {
+            out_bar0_err.write(st.bar0_error);
+        }
+        if !out_ecc.is_null() {
+            out_ecc.write(st.ecc_status);
+        }
+    };
     match gv11b_acr::run_pmu_hs_acr(&mut io, |us| unsafe { df(us) }, acr_slice, &img, image, &inst) {
         Ok(st) => {
-            unsafe {
-                if !out_mailbox0.is_null() {
-                    out_mailbox0.write(st.mailbox0);
-                }
-                if !out_ecc.is_null() {
-                    out_ecc.write(st.ecc_status);
-                }
-            }
+            write_status(st);
             0
         }
         Err(gv11b_acr::Error::AcrFailed(st)) => {
-            unsafe {
-                if !out_mailbox0.is_null() {
-                    out_mailbox0.write(st.mailbox0);
-                }
-                if !out_ecc.is_null() {
-                    out_ecc.write(st.ecc_status);
-                }
-            }
+            write_status(st);
             EIO
         }
         Err(e) => acr_err_to_errno(e, io.last_err),
@@ -635,6 +748,88 @@ mod tests {
             assert_eq!(nv_rs_gv11b_validate_falcon_desc(fecs.as_ptr(), fecs.len(), bad, &mut entry), EINVAL);
             assert_eq!(nv_rs_gv11b_validate_pmu_desc(desc.as_ptr(), desc.len(), 0x400, bad), EINVAL);
             assert_eq!(nv_rs_gv11b_validate_netlist(net.as_ptr(), net.len(), bad), EINVAL);
+        }
+
+        // Compose non-WPR LS blob with real-style netlist (odd instruction lengths) & [GPCCS, FECS] order.
+        let mut fecs_sig = [0u8; 108];
+        let mut gpccs_sig = [0u8; 108];
+        fecs_sig[0..0x48].fill(0xa2);
+        put_u32(&mut fecs_sig, 0x50, 1);
+        gpccs_sig[0..0x48].fill(0xa3);
+        put_u32(&mut gpccs_sig, 0x50, 1);
+
+        let mut gpccs = [0u8; gv11b_fw::FALCON_CTXSW_DESC_FILE_BYTES];
+        put_u32(&mut gpccs, 0x04, 0x100);
+        put_u32(&mut gpccs, 0x08, 0x3400);
+        put_u32(&mut gpccs, 0x0c, 0x3400);
+        gpccs[16..16 + 0x100].fill(0x55);
+        fecs[16..16 + 0x100].fill(0x66);
+
+        // Header (8B) + 4 entries (48B) = 56B, then: id=0 (16B), id=1 (18B, mod4=2), id=2 (16B), id=3 (13B, mod4=1).
+        let mut full_net = [0u8; 128];
+        put_u32(&mut full_net, 4, 4);
+        let entries = [(0u32, 16u32, 56u32), (1, 18, 72), (2, 16, 90), (3, 13, 106)];
+        for (i, (id, sz, off)) in entries.into_iter().enumerate() {
+            put_u32(&mut full_net, 8 + i * 12, id);
+            put_u32(&mut full_net, 8 + i * 12 + 4, sz);
+            put_u32(&mut full_net, 8 + i * 12 + 8, off);
+        }
+        full_net[56..72].fill(0x10);
+        full_net[72..90].fill(0x11);
+        full_net[90..106].fill(0x12);
+        full_net[106..119].fill(0x13);
+
+        let mut blob_out = [0u8; 16 * 1024];
+        let mut blob_sz = 0u32;
+        unsafe {
+            assert_eq!(
+                nv_rs_gv11b_compose_wpr_blob(
+                    fecs.as_ptr(),
+                    fecs.len(),
+                    fecs_sig.as_ptr(),
+                    fecs_sig.len(),
+                    gpccs.as_ptr(),
+                    gpccs.len(),
+                    gpccs_sig.as_ptr(),
+                    gpccs_sig.len(),
+                    full_net.as_ptr(),
+                    full_net.len(),
+                    0xc980_0000,
+                    0xc9a0_0000,
+                    blob_out.as_mut_ptr(),
+                    blob_out.len(),
+                    &mut blob_sz,
+                ),
+                0
+            );
+            assert!(blob_sz > 0x2000 && (blob_sz as usize) <= blob_out.len());
+            // First WPR header is GPCCS (3), second is FECS (2), third word is terminator (0xffff_ffff).
+            assert_eq!(u32::from_le_bytes(blob_out[0..4].try_into().unwrap()), 3);
+            assert_eq!(u32::from_le_bytes(blob_out[24..28].try_into().unwrap()), 2);
+            assert_eq!(
+                u32::from_le_bytes(blob_out[48..52].try_into().unwrap()),
+                0xffff_ffff
+            );
+            assert_eq!(
+                nv_rs_gv11b_compose_wpr_blob(
+                    fecs.as_ptr(),
+                    fecs.len(),
+                    fecs_sig.as_ptr(),
+                    fecs_sig.len(),
+                    gpccs.as_ptr(),
+                    gpccs.len(),
+                    gpccs_sig.as_ptr(),
+                    gpccs_sig.len(),
+                    full_net.as_ptr(),
+                    full_net.len(),
+                    0,
+                    0,
+                    blob_out.as_mut_ptr(),
+                    blob_out.len(),
+                    &mut blob_sz,
+                ),
+                EINVAL
+            );
         }
     }
 }

@@ -18,13 +18,17 @@
 #define NV_RS_GV11B_PCI_VENDOR       0x10deU
 #define NV_RS_GV11B_PCI_DEVICE       0x015bU
 
-#define NV_RS_PMC_INTR_0_OFF         0x100U
-#define NV_RS_PMC_INTR_1_OFF         0x104U
-#define NV_RS_PMC_INTR_EN_CLEAR_0    0x140U
-#define NV_RS_PMC_INTR_EN_CLEAR_1    0x144U
-#define NV_RS_PBUS_BAR2_BLOCK_OFF    0x1714U
-#define NV_RS_GV11B_INST_BLOCK_BYTES 4096U
-#define NV_RS_GV11B_FW_COUNT         10U
+#define NV_RS_PMC_ENABLE_OFF          0x200U
+#define NV_RS_PMC_ENABLE_PFIFO_BIT    (1U << 8)
+#define NV_RS_PMC_ENABLE_PGRAPH_BIT   (1U << 12)
+#define NV_RS_PMC_INTR_0_OFF          0x100U
+#define NV_RS_PMC_INTR_1_OFF          0x104U
+#define NV_RS_PMC_INTR_EN_CLEAR_0     0x140U
+#define NV_RS_PMC_INTR_EN_CLEAR_1     0x144U
+#define NV_RS_PBUS_BAR2_BLOCK_OFF     0x1714U
+#define NV_RS_GV11B_INST_BLOCK_BYTES  4096U
+#define NV_RS_GV11B_WPR_BLOB_BYTES    (128U * 1024U)
+#define NV_RS_GV11B_FW_COUNT          10U
 
 struct nv_rs_platform_gpu;
 
@@ -56,5 +60,6 @@ unsigned long nv_rs_platform_irq_count(const struct nv_rs_platform_gpu *g);
 int nv_rs_platform_fb_bringup(struct nv_rs_platform_gpu *g);
 void nv_rs_platform_free_fb_scratch(struct nv_rs_platform_gpu *g);
 int nv_rs_platform_acr_bringup(struct nv_rs_platform_gpu *g);
+void nv_rs_platform_free_acr_blob(struct nv_rs_platform_gpu *g);
 int nv_rs_platform_gr_bringup(struct nv_rs_platform_gpu *g);
 #endif

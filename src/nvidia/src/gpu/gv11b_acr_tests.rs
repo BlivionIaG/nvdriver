@@ -449,12 +449,21 @@ fn gv11b_compose_wpr_blob_rejects_bad_inputs() {
     );
 
     let mut bad = fw_bytes(2);
-    bad.inst.pop();
+    bad.inst.clear();
     let f = [ls(LsFalcon::Fecs, 0, &bad)];
     assert_eq!(
         compose_wpr_blob(&mut out, &f, &WPR),
         Err(Error::InvalidFalcons)
     );
+
+    // Real Xavier NETA_img.bin instruction regions are variable-length (not 4B-aligned).
+    let mut odd = fw_bytes(2);
+    odd.inst.resize(0x1002, 0xc2);
+    let f_odd = [ls(LsFalcon::Fecs, 0x7e00, &odd)];
+    let odd_blob = compose_wpr_blob(&mut out, &f_odd, &WPR).unwrap();
+    assert_eq!(odd_blob.size, 0x2600);
+    assert_eq!(odd_blob.lsb[0].unwrap().app_code_size, 0x1002);
+    assert!(out[0x2102..0x2200].iter().all(|b| *b == 0));
 
     let mut bad = fw_bytes(2);
     bad.bl.truncate(0x80);

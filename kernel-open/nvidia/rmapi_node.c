@@ -498,6 +498,7 @@ struct nv_rs_rmapi_gpu_node {
     u32 gpu_id;
     u16 device_id;
     u32 irq;
+    u8 dma_bits;
     bool is_platform;
     u8 dma_bits;
     atomic_t runtime_start_users;
@@ -893,6 +894,8 @@ static int nv_rs_proc_gpu_info_show(struct seq_file *m, void *v)
     u32 irq = node ? (node->pdev ? node->pdev->irq : node->irq) : 0;
     int rate = node ? atomic_read(&node->tensor_fp32_rate) : 0;
     bool is_platform = node && node->is_platform;
+    u8 dma_bits = (node && node->dma_bits > 0 && node->dma_bits <= 64) ? node->dma_bits : 47;
+    u64 dma_mask = (dma_bits == 64) ? ~0ULL : ((1ULL << dma_bits) - 1ULL);
 
     (void)v;
     seq_printf(m, "Model: \t\t NVIDIA GPU (0x%04x)\n", did);
@@ -900,8 +903,8 @@ static int nv_rs_proc_gpu_info_show(struct seq_file *m, void *v)
     seq_printf(m, "Bus Location: \t %s\n", node ? node->bdf : "unknown");
     seq_printf(m, "Device Minor: \t %d\n", node ? node->minor_index : -1);
     seq_printf(m, "Bus Type: \t %s\n", is_platform ? "Platform" : "PCIe");
-    seq_puts(m, "DMA Size: \t 47 bits\n");
-    seq_puts(m, "DMA Mask: \t 0x7fffffffffff\n");
+    seq_printf(m, "DMA Size: \t %u bits\n", dma_bits);
+    seq_printf(m, "DMA Mask: \t 0x%llx\n", (unsigned long long)dma_mask);
     seq_printf(m, "Live PCI IRQ: \t %s\n", nv_rs_live_pci_irq() ? "Enabled" : "Disabled");
     seq_printf(m, "Tensor FP32-Acc Rate: \t %s\n", nv_rs_tensor_fp32_rate_str(rate));
     return 0;
@@ -3728,6 +3731,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->gpu_id = gpu_id;
         node->device_id = desc->device;
         node->irq = desc->irq;
+        node->dma_bits = desc->dma_bits;
         node->is_platform = desc->dev && !pdev;
         node->dma_bits = nv_rs_uvm_dma_bits_for_boot0(desc->boot0);
         atomic_set(&node->idle_pstate_mode, 0);

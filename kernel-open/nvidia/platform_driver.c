@@ -1193,6 +1193,7 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
             .bar1 = (u64)g->bar1_phys,
             .bar1_size = (u64)g->bar1_len,
             .boot0 = g->boot0,
+            .dma_bits = (u8)g->dma_bits,
             .read32 = nv_rs_platform_rmapi_read32,
             .release = nv_rs_platform_rmapi_release,
             .cookie = g,

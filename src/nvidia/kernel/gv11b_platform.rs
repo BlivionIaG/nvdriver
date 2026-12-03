@@ -214,9 +214,9 @@ mod tests {
         }
 
         let mut reg = 0u32;
-        let mut unaligned = [0u8; 8];
+        let mut aligned = [0u32; 2];
         unsafe {
-            let bad = unaligned.as_mut_ptr().add(1).cast::<u32>();
+            let bad = aligned.as_mut_ptr().cast::<u8>().add(1).cast::<u32>();
             assert_eq!(nv_rs_gv11b_encode_bar2_bind(0x8000_0000, &mut reg), 0);
             assert_eq!(reg, 0xe008_0000);
             assert_eq!(nv_rs_gv11b_encode_bar2_bind(0, &mut reg), EINVAL);

@@ -2086,3 +2086,8 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
         trees.clear_and_free();
     }
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_uvm_dma_bits_for_boot0(boot0: u32) -> u8 {
+    GpuProperties::dma_bits_for_arch((boot0 >> 20) & 0x1f0)
+}

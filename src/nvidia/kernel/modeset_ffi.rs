@@ -733,3 +733,17 @@ pub unsafe extern "C" fn nv_rs_drm_validate_gem_import_userspace(
         Err(err) => err,
     }
 }
+
+/// FFI entry point for `nvidia_rs_drm.ko`: resolves whether atomic KMS is active.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_effective_modeset(
+    modeset_enabled: u8,
+    tegra_gv11b: u8,
+    render_only: u8,
+) -> u8 {
+    u8::from(nv_rs_core::drm::effective_modeset(
+        modeset_enabled != 0,
+        tegra_gv11b != 0,
+        render_only != 0,
+    ))
+}

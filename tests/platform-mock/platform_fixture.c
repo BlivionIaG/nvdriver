@@ -450,6 +450,76 @@ int main(void) {
             pdev.dev.pm_domain = NULL;
             assert(!nv_rs_mock_gpu_in_use);
         }
+
+        /* Staged tegra_gv11b_bringup=3..5: FB/privring/MMU + WPR1 skip + WPR1 ACR + GR. */
+        {
+            u32 *big_bar0 = (u32 *)calloc(0x420000U / 4U, sizeof(u32));
+            u8 scratch_pages[3][4096];
+            void *saved_bar0 = pdev.mmio_bar0;
+            resource_size_t saved_end = pdev.res[0].end;
+
+            assert(big_bar0 != NULL);
+            memcpy(big_bar0, bar0, sizeof(bar0));
+            /* NV_PBUS_BAR2_BLOCK (0x1714), FB_MMU_CTRL PRI FIFO space+empty (0x100c80), fuses/GR */
+            big_bar0[0x100c80U / 4U] = (1U << 16) | (1U << 15);
+            big_bar0[0x021434U / 4U] = 1U;
+            big_bar0[0x021228U / 4U] = 1U;
+            big_bar0[0x409800U / 4U] = 0x2000U;
+            pdev.mmio_bar0 = big_bar0;
+            pdev.res[0].end = pdev.res[0].start + 0x1000000ULL - 1ULL;
+            pdev.dev.mock_scratch_cpus[0] = scratch_pages[0];
+            pdev.dev.mock_scratch_cpus[1] = scratch_pages[1];
+            pdev.dev.mock_scratch_cpus[2] = scratch_pages[2];
+            pdev.dev.mock_scratch_dmas[0] = 0x123451000ULL;
+            pdev.dev.mock_scratch_dmas[1] = 0x123452000ULL;
+            pdev.dev.mock_scratch_dmas[2] = 0x123453000ULL;
+
+            /* Case A: WPR1 absent -> Stage 3 succeeds, Stage 4 warns & skips safely, Stage 5 runs deltas+ECC read. */
+            nv_rs_mock_wpr_info_lo = 0U;
+            nv_rs_mock_wpr_info_hi = 0U;
+            tegra_gv11b_bringup = 5U;
+            assert(nv_rs_platform_probe(&pdev) == 0);
+            g = (struct nv_rs_platform_gpu *)platform_get_drvdata(&pdev);
+            assert(g != NULL && g->fb_ready && g->priv_sec_en == 1U && g->wpr1_start == 0ULL);
+            assert(!g->acr_ran && g->gr_ready && g->gr_ecc_enabled == 1U && g->gr_image_size == 0U);
+            assert(big_bar0[0x100c10U / 4U] == (u32)(0x123451000ULL >> 8));
+            assert(big_bar0[0x100cb8U / 4U] == ((u32)((0x123450000ULL >> 12) << 4) | 2U));
+            assert(big_bar0[0x409c24U / 4U] == 0x007f0003U);
+            assert(pdev.dev.mock_inst_allocs - pdev.dev.mock_inst_frees == 4);
+            nv_rs_platform_remove(&pdev);
+            assert(pdev.dev.mock_inst_allocs == pdev.dev.mock_inst_frees);
+            assert(nv_rs_mock_kv_allocs == nv_rs_mock_kv_frees);
+            assert(!nv_rs_mock_gpu_in_use);
+
+            /* Case B: Valid 128 KiB aligned WPR1 -> Stage 4 runs ACR, Stage 5 starts FECS and reads image size. */
+            nv_rs_mock_wpr_info_lo = 0x00100002U; /* 0x10000000 */
+            nv_rs_mock_wpr_info_hi = 0x00101e03U; /* 0x10200000 */
+            big_bar0[0x100cb8U / 4U] = 0U;
+            assert(nv_rs_platform_probe(&pdev) == 0);
+            g = (struct nv_rs_platform_gpu *)platform_get_drvdata(&pdev);
+            assert(g != NULL && g->wpr1_start == 0x10000000ULL && g->wpr1_end == 0x10200000ULL);
+            assert(g->acr_ran && g->gr_ready && g->gr_image_size == 0x2000U);
+            assert(!nv_rs_mock_acr_in_use);
+            nv_rs_platform_remove(&pdev);
+            assert(pdev.dev.mock_inst_allocs == pdev.dev.mock_inst_frees);
+            assert(nv_rs_mock_kv_allocs == nv_rs_mock_kv_frees);
+            assert(!nv_rs_mock_gpu_in_use);
+
+            /* Case C: Stage 3 rollback when FB privring times out (no leaked DMA pages). */
+            nv_rs_mock_privring_timeout = true;
+            tegra_gv11b_bringup = 3U;
+            assert(nv_rs_platform_probe(&pdev) == -ETIMEDOUT);
+            nv_rs_mock_privring_timeout = false;
+            assert(pdev.dev.mock_inst_allocs == pdev.dev.mock_inst_frees);
+            assert(!nv_rs_mock_gpu_in_use);
+
+            tegra_gv11b_bringup = 0U;
+            nv_rs_mock_wpr_info_lo = 0U;
+            nv_rs_mock_wpr_info_hi = 0U;
+            pdev.mmio_bar0 = saved_bar0;
+            pdev.res[0].end = saved_end;
+            free(big_bar0);
+        }
     }
 
     nv_rs_platform_driver_unregister();

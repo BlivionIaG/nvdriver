@@ -1,9 +1,120 @@
 //! Stack-bounded `#![no_std]` kernel FFI helpers for Tegra194 `GV11B` firmware
-//! validation and unified-sysmem BAR2 setup.
-use core::slice;
-use nv_rs_core::{gpu::gv11b_fw, mmu::bar2};
+//! validation, unified-sysmem BAR2/FB/MMU setup, DVFS hwmon, PMU HS ACR, and GR deltas.
+use core::{ffi::c_void, slice};
+use nv_rs_abi::NvStatus;
+use nv_rs_core::{
+    gpu::{
+        gr_golden, gv11b_acr, gv11b_dvfs,
+        gv11b_fb::{self, Gv11bFbSysmem},
+        gv11b_fw, gv11b_gr, registers,
+    },
+    mmu::{bar2, ramin::Aperture},
+};
 
 const EINVAL: i32 = -22;
+const EIO: i32 = -5;
+const ETIMEDOUT: i32 = -110;
+const GV11B_WPR_ALIGN: u64 = 128 * 1024;
+const GV11B_DMA_LIMIT: u64 = 1u64 << 40;
+
+type RegReadFn = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
+type RegWriteFn = unsafe extern "C" fn(*mut c_void, u32, u32) -> i32;
+type DelayUsFn = unsafe extern "C" fn(u32);
+
+struct CbRegIo {
+    ctx: *mut c_void,
+    read_fn: RegReadFn,
+    write_fn: RegWriteFn,
+    delay_fn: Option<DelayUsFn>,
+    last_err: i32,
+}
+
+impl CbRegIo {
+    fn new(
+        ctx: *mut c_void,
+        read_fn: RegReadFn,
+        write_fn: RegWriteFn,
+        delay_fn: Option<DelayUsFn>,
+    ) -> Self {
+        Self {
+            ctx,
+            read_fn,
+            write_fn,
+            delay_fn,
+            last_err: 0,
+        }
+    }
+}
+
+impl registers::RegisterIo for CbRegIo {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        let mut val = 0u32;
+        let rc = unsafe { (self.read_fn)(self.ctx, offset, &mut val) };
+        if rc != 0 {
+            self.last_err = rc;
+            return Err(NvStatus(0xffff));
+        }
+        Ok(val)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        let rc = unsafe { (self.write_fn)(self.ctx, offset, value) };
+        if rc != 0 {
+            self.last_err = rc;
+            return Err(NvStatus(0xffff));
+        }
+        Ok(())
+    }
+}
+
+impl gr_golden::Io for CbRegIo {
+    fn read32(&mut self, offset: u32) -> u32 {
+        match <Self as registers::RegisterIo>::read32(self, offset) {
+            Ok(v) => v,
+            Err(_) => 0xbadf_ffff,
+        }
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) {
+        let _ = <Self as registers::RegisterIo>::write32(self, offset, value);
+    }
+
+    fn delay_us(&mut self, microseconds: u32) {
+        if let Some(delay) = self.delay_fn {
+            unsafe { delay(microseconds) };
+        }
+    }
+}
+
+fn fb_err_to_errno(err: gv11b_fb::Error, io_err: i32) -> i32 {
+    match err {
+        gv11b_fb::Error::Timeout => ETIMEDOUT,
+        gv11b_fb::Error::Io(_) => {
+            if io_err < 0 {
+                io_err
+            } else {
+                EIO
+            }
+        }
+        gv11b_fb::Error::AddressRange
+        | gv11b_fb::Error::Alignment
+        | gv11b_fb::Error::VideoAperture => EINVAL,
+    }
+}
+
+fn acr_err_to_errno(err: gv11b_acr::Error, io_err: i32) -> i32 {
+    match err {
+        gv11b_acr::Error::ScrubTimeout | gv11b_acr::Error::HaltTimeout => ETIMEDOUT,
+        gv11b_acr::Error::Io(_) | gv11b_acr::Error::AcrFailed(_) => {
+            if io_err < 0 {
+                io_err
+            } else {
+                EIO
+            }
+        }
+        _ => EINVAL,
+    }
+}
 
 fn valid_opt_out<T>(out: *mut T) -> bool {
     out.is_null() || out.is_aligned()
@@ -14,6 +125,13 @@ unsafe fn byte_slice<'a>(bytes: *const u8, len: usize) -> Option<&'a [u8]> {
         return None;
     }
     Some(unsafe { slice::from_raw_parts(bytes, len) })
+}
+
+unsafe fn byte_slice_mut<'a>(bytes: *mut u8, len: usize) -> Option<&'a mut [u8]> {
+    if bytes.is_null() || len == 0 || len > isize::MAX as usize {
+        return None;
+    }
+    Some(unsafe { slice::from_raw_parts_mut(bytes, len) })
 }
 
 #[unsafe(no_mangle)]
@@ -124,6 +242,292 @@ pub unsafe extern "C" fn nv_rs_gv11b_encode_bar2_bind(inst_dma: u64, out_reg: *m
         return EINVAL;
     };
     unsafe { out_reg.write(reg) };
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gv11b_dvfs_hwmon_sample(
+    gpc_khz: u32,
+    power_cap_mw: u32,
+    out_gpc_mhz: *mut u32,
+    out_cap_uw: *mut u64,
+    out_tmax_mc: *mut i32,
+    out_tcrit_mc: *mut i32,
+    out_valid_mask: *mut u32,
+) -> i32 {
+    if !valid_opt_out(out_gpc_mhz)
+        || !valid_opt_out(out_cap_uw)
+        || !valid_opt_out(out_tmax_mc)
+        || !valid_opt_out(out_tcrit_mc)
+        || !valid_opt_out(out_valid_mask)
+    {
+        return EINVAL;
+    }
+    let gpc = (gpc_khz > 0).then_some(gpc_khz);
+    let sample = gv11b_dvfs::build_gv11b_hwmon_sample(gpc, None, None, power_cap_mw);
+    unsafe {
+        if !out_gpc_mhz.is_null() {
+            out_gpc_mhz.write(sample.gpc_mhz);
+        }
+        if !out_cap_uw.is_null() {
+            out_cap_uw.write(sample.power_cap_uw);
+        }
+        if !out_tmax_mc.is_null() {
+            out_tmax_mc.write(sample.temp_max_mc);
+        }
+        if !out_tcrit_mc.is_null() {
+            out_tcrit_mc.write(sample.temp_crit_mc);
+        }
+        if !out_valid_mask.is_null() {
+            out_valid_mask.write(sample.valid_mask);
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gv11b_fb_bringup(
+    ctx: *mut c_void,
+    read_fn: Option<RegReadFn>,
+    write_fn: Option<RegWriteFn>,
+    flush_dma: u64,
+    debug_wr_dma: u64,
+    debug_rd_dma: u64,
+    coherent: u8,
+    priv_sec_en: u8,
+) -> i32 {
+    let (Some(rf), Some(wf)) = (read_fn, write_fn) else {
+        return EINVAL;
+    };
+    let mut io = CbRegIo::new(ctx, rf, wf, None);
+    if let Err(e) = gv11b_fb::privring_enumerate(&mut io, gv11b_fb::PRIVRING_POLLS) {
+        return fb_err_to_errno(e, io.last_err);
+    }
+    let cfg = Gv11bFbSysmem {
+        flush_phys: flush_dma,
+        debug_wr_phys: debug_wr_dma,
+        debug_rd_phys: debug_rd_dma,
+        aperture: if coherent != 0 {
+            Aperture::SystemCoherent
+        } else {
+            Aperture::SystemNoncoherent
+        },
+        priv_sec_en: priv_sec_en != 0,
+    };
+    if let Err(e) = gv11b_fb::fb_init_sysmem(&mut io, &cfg) {
+        return fb_err_to_errno(e, io.last_err);
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gv11b_mmu_invalidate_pdb(
+    ctx: *mut c_void,
+    read_fn: Option<RegReadFn>,
+    write_fn: Option<RegWriteFn>,
+    pdb_dma: u64,
+    coherent: u8,
+) -> i32 {
+    let (Some(rf), Some(wf)) = (read_fn, write_fn) else {
+        return EINVAL;
+    };
+    let mut io = CbRegIo::new(ctx, rf, wf, None);
+    let aperture = if coherent != 0 {
+        Aperture::SystemCoherent
+    } else {
+        Aperture::SystemNoncoherent
+    };
+    match gv11b_fb::mmu_invalidate_pdb_sysmem(&mut io, pdb_dma, aperture, gv11b_fb::PRIVRING_POLLS) {
+        Ok(()) => 0,
+        Err(e) => fb_err_to_errno(e, io.last_err),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gv11b_acr_probe(
+    ctx: *mut c_void,
+    read_fn: Option<RegReadFn>,
+    write_fn: Option<RegWriteFn>,
+    out_priv_sec: *mut u8,
+    out_sec_debug: *mut u8,
+    out_wpr_start: *mut u64,
+    out_wpr_end: *mut u64,
+) -> i32 {
+    if !valid_opt_out(out_wpr_start) || !valid_opt_out(out_wpr_end) {
+        return EINVAL;
+    }
+    let (Some(rf), Some(wf)) = (read_fn, write_fn) else {
+        return EINVAL;
+    };
+    let mut io = CbRegIo::new(ctx, rf, wf, None);
+    let sec = match gv11b_acr::read_security_state(&mut io) {
+        Ok(s) => s,
+        Err(e) => return acr_err_to_errno(e, io.last_err),
+    };
+    unsafe {
+        if !out_priv_sec.is_null() {
+            out_priv_sec.write(u8::from(sec.priv_sec_en));
+        }
+        if !out_sec_debug.is_null() {
+            out_sec_debug.write(u8::from(sec.sec_debug_en));
+        }
+    }
+    let (wpr_start, wpr_end) = match gv11b_acr::read_wpr1_bounds(&mut io) {
+        Ok(wpr) => (wpr.start, wpr.end),
+        Err(gv11b_acr::Error::InvalidWpr | gv11b_acr::Error::DmaOutOfRange) => (0, 0),
+        Err(e) => return acr_err_to_errno(e, io.last_err),
+    };
+    unsafe {
+        if !out_wpr_start.is_null() {
+            out_wpr_start.write(wpr_start);
+        }
+        if !out_wpr_end.is_null() {
+            out_wpr_end.write(wpr_end);
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gv11b_acr_run_pmu(
+    ctx: *mut c_void,
+    read_fn: Option<RegReadFn>,
+    write_fn: Option<RegWriteFn>,
+    delay_us: Option<DelayUsFn>,
+    acr_mut: *mut u8,
+    acr_len: usize,
+    wpr_start: u64,
+    wpr_end: u64,
+    inst_dma: u64,
+    coherent: u8,
+    use_dbg: u8,
+    out_mailbox0: *mut u32,
+    out_ecc: *mut u32,
+) -> i32 {
+    if !valid_opt_out(out_mailbox0) || !valid_opt_out(out_ecc) {
+        return EINVAL;
+    }
+    let (Some(rf), Some(wf), Some(df)) = (read_fn, write_fn, delay_us) else {
+        return EINVAL;
+    };
+    if wpr_start == 0
+        || wpr_start >= wpr_end
+        || wpr_end > GV11B_DMA_LIMIT
+        || ((wpr_start | wpr_end) & (GV11B_WPR_ALIGN - 1)) != 0
+    {
+        return EINVAL;
+    }
+    let Some(acr_slice) = (unsafe { byte_slice_mut(acr_mut, acr_len) }) else {
+        return EINVAL;
+    };
+    let img = match gv11b_acr::parse_hs_acr_image(acr_slice) {
+        Ok(v) => v,
+        Err(e) => return acr_err_to_errno(e, 0),
+    };
+    let image = if use_dbg != 0 {
+        gv11b_acr::AcrImage::Dbg
+    } else {
+        gv11b_acr::AcrImage::Prod
+    };
+    if let Err(e) = gv11b_acr::patch_hs_signature(acr_slice, &img, image) {
+        return acr_err_to_errno(e, 0);
+    }
+    let inst = gv11b_acr::PmuInstBlock {
+        phys: inst_dma,
+        aperture: if coherent != 0 {
+            gv11b_acr::SysAperture::SystemCoherent
+        } else {
+            gv11b_acr::SysAperture::SystemNoncoherent
+        },
+    };
+    let mut io = CbRegIo::new(ctx, rf, wf, Some(df));
+    match gv11b_acr::run_pmu_hs_acr(&mut io, |us| unsafe { df(us) }, acr_slice, &img, image, &inst) {
+        Ok(st) => {
+            unsafe {
+                if !out_mailbox0.is_null() {
+                    out_mailbox0.write(st.mailbox0);
+                }
+                if !out_ecc.is_null() {
+                    out_ecc.write(st.ecc_status);
+                }
+            }
+            0
+        }
+        Err(gv11b_acr::Error::AcrFailed(st)) => {
+            unsafe {
+                if !out_mailbox0.is_null() {
+                    out_mailbox0.write(st.mailbox0);
+                }
+                if !out_ecc.is_null() {
+                    out_ecc.write(st.ecc_status);
+                }
+            }
+            EIO
+        }
+        Err(e) => acr_err_to_errno(e, io.last_err),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gv11b_gr_bringup(
+    ctx: *mut c_void,
+    read_fn: Option<RegReadFn>,
+    write_fn: Option<RegWriteFn>,
+    delay_us: Option<DelayUsFn>,
+    do_fecs_start: u8,
+    do_ecc_scrub: u8,
+    tpc_mask: u32,
+    out_image_size: *mut u32,
+    out_ecc_enabled: *mut u8,
+    out_ecc_status: *mut u32,
+) -> i32 {
+    if !valid_opt_out(out_image_size) || !valid_opt_out(out_ecc_status) {
+        return EINVAL;
+    }
+    let (Some(rf), Some(wf)) = (read_fn, write_fn) else {
+        return EINVAL;
+    };
+    let mut io = CbRegIo::new(ctx, rf, wf, delay_us);
+    if gv11b_gr::apply_gv11b_gr_deltas(&mut io) != NvStatus::OK || io.last_err != 0 {
+        return if io.last_err < 0 { io.last_err } else { EIO };
+    }
+    let mut img_sz = 0u32;
+    if do_fecs_start != 0 {
+        match gv11b_gr::start_fecs_gpccs_and_handshake(&mut io) {
+            Ok(sizes) => img_sz = sizes.image,
+            Err(st) if st == gr_golden::TIMEOUT => return ETIMEDOUT,
+            Err(_) => return if io.last_err < 0 { io.last_err } else { EIO },
+        }
+    }
+    let ecc_en = match gv11b_gr::gv11b_ecc_enabled(&mut io) {
+        Ok(v) => v,
+        Err(_) => return if io.last_err < 0 { io.last_err } else { EIO },
+    };
+    if ecc_en && do_ecc_scrub != 0 {
+        let mask = (tpc_mask & 0xf) as u8;
+        match gv11b_gr::scrub_gv11b_ecc_if_enabled(&mut io, mask, &gv11b_gr::GV11B_SM_ECC_CONTROL_REGS) {
+            Ok(_) => {}
+            Err(st) if st == gr_golden::TIMEOUT => return ETIMEDOUT,
+            Err(_) => return if io.last_err < 0 { io.last_err } else { EIO },
+        }
+    }
+    let ecc_status = match gv11b_gr::read_gv11b_ecc_status(&mut io) {
+        Ok(v) => v,
+        Err(_) => return if io.last_err < 0 { io.last_err } else { EIO },
+    };
+    unsafe {
+        if !out_image_size.is_null() {
+            out_image_size.write(img_sz);
+        }
+        if !out_ecc_enabled.is_null() {
+            out_ecc_enabled.write(u8::from(ecc_en));
+        }
+        if !out_ecc_status.is_null() {
+            for (idx, word) in ecc_status.into_iter().enumerate() {
+                out_ecc_status.add(idx).write(word);
+            }
+        }
+    }
     0
 }
 

@@ -53,4 +53,8 @@ int nv_rs_platform_bind_bar2(struct nv_rs_platform_gpu *g);
 int nv_rs_platform_irq_register(struct nv_rs_platform_gpu *g);
 void nv_rs_platform_irq_unregister(struct nv_rs_platform_gpu *g);
 unsigned long nv_rs_platform_irq_count(const struct nv_rs_platform_gpu *g);
+int nv_rs_platform_fb_bringup(struct nv_rs_platform_gpu *g);
+void nv_rs_platform_free_fb_scratch(struct nv_rs_platform_gpu *g);
+int nv_rs_platform_acr_bringup(struct nv_rs_platform_gpu *g);
+int nv_rs_platform_gr_bringup(struct nv_rs_platform_gpu *g);
 #endif

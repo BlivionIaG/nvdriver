@@ -4689,6 +4689,15 @@ void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)
         nv_rs_rmapi_gpu_nodes[minor].caps_dir = NULL;
 #endif
     } else {
+        /* Unreachable under normal platform_driver remove (runs once), yet still reclaim any
+         * probe ref/cookie if called on an already-deactivated slot so release() never leaks. */
+        if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS) {
+            release = nv_rs_rmapi_gpu_nodes[minor].release;
+            cookie = nv_rs_rmapi_gpu_nodes[minor].cookie;
+            nv_rs_rmapi_gpu_nodes[minor].read32 = NULL;
+            nv_rs_rmapi_gpu_nodes[minor].release = NULL;
+            nv_rs_rmapi_gpu_nodes[minor].cookie = NULL;
+        }
         minor = -1;
     }
     mutex_unlock(&nv_rs_rmapi_lock);

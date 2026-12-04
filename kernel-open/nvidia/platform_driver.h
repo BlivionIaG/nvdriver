@@ -10,6 +10,8 @@
 
 #define NV_RS_GV11B_BOOT42_CHIP_MASK 0x3ffU
 #define NV_RS_GV11B_BOOT42_CHIP_ID   0x15bU
+/* Synthetic BDF 0xffff:00:00.0 for a single integrated GV11B SoC platform GPU;
+ * SoCs using this path are not expected to host a real PCI domain 0xffff. */
 #define NV_RS_PLAT_DOMAIN            0xffffU
 #define NV_RS_PLAT_BUS               0U
 #define NV_RS_PLAT_SLOT              0U

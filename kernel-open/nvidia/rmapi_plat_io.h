@@ -21,7 +21,9 @@ struct nv_rs_plat_io_vma {
 
 static DEFINE_MUTEX(nv_rs_rmapi_plat_io_lock);
 static LIST_HEAD(nv_rs_rmapi_plat_io_vmas);
-/* Start well above sysmem allocation page offsets so platform IO zaps never hit RAM VMAs. */
+/* Start well above sysmem allocation page offsets so platform IO zaps never hit RAM VMAs.
+ * This global cursor advances monotonically without recycling freed ranges and returns
+ * -ENOMEM if exhausted against (MAX_LFS_FILESIZE >> PAGE_SHIFT). */
 static unsigned long nv_rs_rmapi_plat_io_next_pgoff = 1UL << 20;
 
 static void nv_rs_plat_io_vma_unlink_locked(struct kref *kref)
@@ -112,6 +114,9 @@ static int nv_rs_rmapi_plat_io_mmap_setup(struct file *file, struct vm_area_stru
     map->io_bytes = size;
     list_add_tail(&map->link, &nv_rs_rmapi_plat_io_vmas);
     mutex_unlock(&nv_rs_rmapi_plat_io_lock);
+    /* Synthetic pgoff (>= 1 << 20) keeps unmap_mapping_range() aligned to this BAR VMA
+     * without touching sysmem mappings; as a trade-off, /proc/<pid>/maps shows this
+     * synthetic offset and ptrace/gdb access fails because .access is omitted. */
     vma->vm_pgoff = map->pgoff;
     vma->vm_private_data = map;
     vma->vm_ops = &nv_rs_rmapi_plat_io_vm_operations;

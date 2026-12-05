@@ -80,11 +80,22 @@ pub struct EccScrubUnit {
 pub const GV11B_SM_ECC_CONTROL_REGS: [u32; 5] =
     [0x41_9b54, 0x41_9b68, 0x41_9e20, 0x41_9e34, 0x41_9e48];
 
-/// ECC status registers of units with no SW scrub (FECS, GPCCS, GCC L1.5,
-/// GPC MMU L1TLB); read back after the SM scrub for error-count checks.
+/// ECC control/status registers of units with no SW scrub (FECS, GPCCS, GCC L1.5,
+/// GPC MMU L1TLB); read back separately from the error-count registers.
 pub const GV11B_ECC_STATUS: [u32; 8] = [
     0x40_968c, 0x40_9678, 0x50_268c, 0x50_2678, 0x50_1044, 0x50_1048, 0x50_0310, 0x50_0314,
 ];
+
+/// FECS Falcon IMEM/DMEM corrected and uncorrected ECC error-count registers (`hw_gr_gv11b.h`).
+pub const FECS_ECC_CORRECTED_ERR_COUNT: u32 = 0x40_967c;
+pub const FECS_ECC_UNCORRECTED_ERR_COUNT: u32 = 0x40_9680;
+
+/// FECS corrected and uncorrected ECC error counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FecsEccCounts {
+    pub corrected: u32,
+    pub uncorrected: u32,
+}
 
 /// FECS context buffer sizes from the discover methods.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -275,13 +286,21 @@ pub fn scrub_gv11b_ecc_if_enabled<I: Io>(
     Ok(true)
 }
 
-/// Reads the non-SM ECC status registers (`GV11B_ECC_STATUS` order).
+/// Reads the non-SM ECC control/status registers (`GV11B_ECC_STATUS` order).
 pub fn read_gv11b_ecc_status<I: Io>(io: &mut I) -> Result<[u32; 8], NvStatus> {
     let mut out = [0u32; 8];
     for (slot, &reg) in out.iter_mut().zip(GV11B_ECC_STATUS.iter()) {
         *slot = read(io, reg)?;
     }
     Ok(out)
+}
+
+/// Reads the FECS corrected and uncorrected ECC error-count registers separately from control/status.
+pub fn read_gv11b_fecs_ecc_counts<I: Io>(io: &mut I) -> Result<FecsEccCounts, NvStatus> {
+    Ok(FecsEccCounts {
+        corrected: read(io, FECS_ECC_CORRECTED_ERR_COUNT)?,
+        uncorrected: read(io, FECS_ECC_UNCORRECTED_ERR_COUNT)?,
+    })
 }
 
 #[cfg(test)]
@@ -588,5 +607,34 @@ mod tests {
         assert_eq!(read_gv11b_ecc_status(&mut gr), Err(TIMEOUT));
         let mut gr = FakeGv11b::new().with(0x50_1044, 0xbad0_0001);
         assert_eq!(read_gv11b_ecc_status(&mut gr), Err(TIMEOUT));
+    }
+
+    #[test]
+    fn fecs_ecc_error_counters_read_separately_from_status() {
+        let mut gr = FakeGv11b::new()
+            .with(0x40_9678, 0x11)
+            .with(0x40_968c, 0x22)
+            .with(FECS_ECC_CORRECTED_ERR_COUNT, 3)
+            .with(FECS_ECC_UNCORRECTED_ERR_COUNT, 1);
+        let counts = read_gv11b_fecs_ecc_counts(&mut gr).unwrap();
+        assert_eq!(
+            counts,
+            FecsEccCounts {
+                corrected: 3,
+                uncorrected: 1,
+            }
+        );
+        let st = read_gv11b_ecc_status(&mut gr).unwrap();
+        assert_eq!(st[0], 0x22);
+        assert_eq!(st[1], 0x11);
+        assert!(gr.writes.is_empty());
+    }
+
+    #[test]
+    fn fecs_ecc_error_counters_propagate_pri_errors() {
+        let mut gr = FakeGv11b::new().with(FECS_ECC_CORRECTED_ERR_COUNT, u32::MAX);
+        assert_eq!(read_gv11b_fecs_ecc_counts(&mut gr), Err(TIMEOUT));
+        let mut gr = FakeGv11b::new().with(FECS_ECC_UNCORRECTED_ERR_COUNT, 0xbad0_0001);
+        assert_eq!(read_gv11b_fecs_ecc_counts(&mut gr), Err(TIMEOUT));
     }
 }

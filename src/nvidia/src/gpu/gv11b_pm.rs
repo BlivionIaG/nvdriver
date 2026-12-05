@@ -62,11 +62,16 @@ pub enum Fault {
         err: gv11b_fb::Error,
         quiesced: bool,
     },
-    Acr(gv11b_acr::Error),
+    Acr {
+        err: gv11b_acr::Error,
+        gr_quiesced: bool,
+    },
     /// `gv11b_acr::read_wpr_info` exhausted its 16 index-echo polls; kept
-    /// distinct from `Acr(Error::InvalidWpr)` so transient WPR read-poll
-    /// exhaustion can replay without modifying `gv11b_acr::Error`.
-    WprReadTimeout,
+    /// distinct from `Acr { err: Error::InvalidWpr, .. }` so transient WPR
+    /// read-poll exhaustion can replay when active GR/engines are quiesced.
+    WprReadTimeout {
+        gr_quiesced: bool,
+    },
     /// `gv11b_gr` returns raw `NvStatus` (PRI error, timeout, mailbox fail)
     /// without stopping FECS/GPCCS; the caller must confirm quiescence before
     /// a power-cycle replay is allowed.
@@ -96,12 +101,19 @@ pub const fn classify(fault: Fault) -> Recovery {
     match fault {
         Fault::Bringup(_) => Recovery::Fatal,
         Fault::Fb { err, quiesced } => classify_fb(err, quiesced),
-        Fault::Acr(err) => classify_acr(err),
-        Fault::WprReadTimeout | Fault::Gr { quiesced: true, .. } => Recovery::Replay,
-        Fault::Gr {
-            quiesced: false, ..
+        Fault::Acr { err, gr_quiesced } => classify_acr(err, gr_quiesced),
+        Fault::WprReadTimeout { gr_quiesced }
+        | Fault::Gr {
+            quiesced: gr_quiesced,
+            ..
+        } => {
+            if gr_quiesced {
+                Recovery::Replay
+            } else {
+                Recovery::PinUntilPlatformReset
+            }
         }
-        | Fault::PowerOffFailed => Recovery::PinUntilPlatformReset,
+        Fault::PowerOffFailed => Recovery::PinUntilPlatformReset,
     }
 }
 
@@ -121,13 +133,19 @@ const fn classify_fb(err: gv11b_fb::Error, quiesced: bool) -> Recovery {
 }
 
 /// See `gv11b_acr::run_pmu_hs_acr` for the buffer-lifetime contract.
-const fn classify_acr(err: gv11b_acr::Error) -> Recovery {
+const fn classify_acr(err: gv11b_acr::Error, gr_quiesced: bool) -> Recovery {
     use gv11b_acr::Error as E;
     match err {
         E::HaltTimeoutUnquiesced(_) | E::PostStartIoUnquiesced { .. } => {
             Recovery::PinUntilPlatformReset
         }
-        E::Io(_) | E::ScrubTimeout | E::HaltTimeout | E::AcrFailed(_) => Recovery::Replay,
+        E::Io(_) | E::ScrubTimeout | E::HaltTimeout | E::AcrFailed(_) => {
+            if gr_quiesced {
+                Recovery::Replay
+            } else {
+                Recovery::PinUntilPlatformReset
+            }
+        }
         E::Fw(_)
         | E::Truncated
         | E::InvalidBounds
@@ -643,9 +661,10 @@ mod tests {
 
     #[test]
     fn unquiesced_acr_pins_until_platform_reset() {
-        let fault = Fault::Acr(gv11b_acr::Error::HaltTimeoutUnquiesced(
-            QuiesceFailure::ResetNotAsserted(0),
-        ));
+        let fault = Fault::Acr {
+            err: gv11b_acr::Error::HaltTimeoutUnquiesced(QuiesceFailure::ResetNotAsserted(0)),
+            gr_quiesced: true,
+        };
         let mut pm = Gv11bPm::new(3);
         let mut action = pm.step(PmEvent::PowerOn).unwrap();
         while action != PmAction::RunStage(Gv11bStage::PmuAcrSysmemWpr) {
@@ -688,14 +707,41 @@ mod tests {
         let io = crate::gpu::gr_golden::TIMEOUT;
         let quiesce = QuiesceFailure::Io(io);
         assert_eq!(
-            classify(Fault::Acr(A::PostStartIoUnquiesced {
-                cause: io,
-                reset: quiesce,
-            })),
+            classify(Fault::Acr {
+                err: A::PostStartIoUnquiesced {
+                    cause: io,
+                    reset: quiesce,
+                },
+                gr_quiesced: true,
+            }),
             Recovery::PinUntilPlatformReset
         );
-        for err in [A::Io(io), A::ScrubTimeout, A::HaltTimeout] {
-            assert_eq!(classify(Fault::Acr(err)), Recovery::Replay);
+        let acr_status = gv11b_acr::AcrStatus {
+            mailbox0: 1,
+            mailbox1: 0,
+            bar0_error: 0,
+            ecc_status: 0,
+        };
+        for err in [
+            A::Io(io),
+            A::ScrubTimeout,
+            A::HaltTimeout,
+            A::AcrFailed(acr_status),
+        ] {
+            assert_eq!(
+                classify(Fault::Acr {
+                    err,
+                    gr_quiesced: true,
+                }),
+                Recovery::Replay
+            );
+            assert_eq!(
+                classify(Fault::Acr {
+                    err,
+                    gr_quiesced: false,
+                }),
+                Recovery::PinUntilPlatformReset
+            );
         }
         for err in [
             A::Truncated,
@@ -703,7 +749,13 @@ mod tests {
             A::DmaOutOfRange,
             A::ImemTooSmall,
         ] {
-            assert_eq!(classify(Fault::Acr(err)), Recovery::Fatal);
+            assert_eq!(
+                classify(Fault::Acr {
+                    err,
+                    gr_quiesced: true,
+                }),
+                Recovery::Fatal
+            );
         }
         for err in [gv11b_fb::Error::Io(io), gv11b_fb::Error::Timeout] {
             assert_eq!(
@@ -734,7 +786,14 @@ mod tests {
                 Recovery::Fatal
             );
         }
-        assert_eq!(classify(Fault::WprReadTimeout), Recovery::Replay);
+        assert_eq!(
+            classify(Fault::WprReadTimeout { gr_quiesced: true }),
+            Recovery::Replay
+        );
+        assert_eq!(
+            classify(Fault::WprReadTimeout { gr_quiesced: false }),
+            Recovery::PinUntilPlatformReset
+        );
         assert_eq!(
             classify(Fault::Gr {
                 status: io,
@@ -757,5 +816,30 @@ mod tests {
             classify(Fault::Bringup(BringupError::DmaOutOfRange)),
             Recovery::Fatal
         );
+    }
+
+    #[test]
+    fn runtime_wpr_or_acr_without_gr_quiescence_pins_instead_of_replaying() {
+        let mut pm = Gv11bPm::new(2);
+        boot(&mut pm);
+        let unquiesced_wpr = Fault::WprReadTimeout { gr_quiesced: false };
+        assert_eq!(
+            pm.step(PmEvent::RuntimeFault(unquiesced_wpr)),
+            Ok(PmAction::HoldPinned)
+        );
+        assert_eq!(pm.state(), PmState::Pinned(unquiesced_wpr));
+        assert_eq!(pm.retries_left(), 2);
+        assert_eq!(pm.step(PmEvent::PlatformResetDone), Ok(PmAction::None));
+
+        boot(&mut pm);
+        let unquiesced_acr = Fault::Acr {
+            err: gv11b_acr::Error::ScrubTimeout,
+            gr_quiesced: false,
+        };
+        assert_eq!(
+            pm.step(PmEvent::RuntimeFault(unquiesced_acr)),
+            Ok(PmAction::HoldPinned)
+        );
+        assert_eq!(pm.state(), PmState::Pinned(unquiesced_acr));
     }
 }

@@ -636,6 +636,55 @@ int main(void) {
             tegra_gv11b_bringup = 0U;
             assert(nv_rs_platform_driver_register() == 0);
         }
+
+        /* A block retained after an unbind failure with unconfirmed suspension stays pinned across a
+         * reprobe that fails before writing BAR2, until runtime suspend or reset confirms the stop. */
+        {
+            int dummy_genpd = 1;
+            pdev.dev.pm_domain = &dummy_genpd;
+            pdev.dev.mock_pm_stay_active = true;
+            tegra_gv11b_bringup = 2U;
+            assert(nv_rs_platform_probe(&pdev) == 0);
+            bar0[NV_RS_PBUS_BIND_STATUS_OFF / 4] = NV_RS_PBUS_BIND_STATUS_BAR2_MASK;
+            nv_rs_platform_remove(&pdev);
+            bar0[NV_RS_PBUS_BIND_STATUS_OFF / 4] = 0U;
+            assert(pdev.dev.mock_dev_refs == 1);
+            assert(pdev.dev.mock_inst_allocs == pdev.dev.mock_inst_frees + 1);
+
+            /* Reprobe fails at firmware load, before BAR2 is written; no reset, PM stays active. */
+            nv_rs_mock_fw_fail_idx = 3;
+            assert(nv_rs_platform_probe(&pdev) == -ENOENT);
+            assert(!nv_rs_mock_gpu_in_use && !pdev.dev.pm_enabled && pdev.dev.pm_usage == 0);
+            assert(pdev.dev.mock_dev_refs == 1);
+            assert(pdev.dev.mock_inst_allocs == pdev.dev.mock_inst_frees + 1);
+
+            /* Same failure with confirmed runtime suspend frees the retained block. */
+            pdev.dev.mock_pm_stay_active = false;
+            assert(nv_rs_platform_probe(&pdev) == -ENOENT);
+            assert(!nv_rs_mock_gpu_in_use);
+            assert(pdev.dev.mock_dev_refs == 0);
+            assert(pdev.dev.mock_inst_allocs == pdev.dev.mock_inst_frees);
+
+            /* Retain again, then a confirmed reset (PM still active) frees it on the failing reprobe. */
+            pdev.dev.mock_pm_stay_active = true;
+            nv_rs_mock_fw_fail_idx = -1;
+            assert(nv_rs_platform_probe(&pdev) == 0);
+            bar0[NV_RS_PBUS_BIND_STATUS_OFF / 4] = NV_RS_PBUS_BIND_STATUS_BAR2_MASK;
+            nv_rs_platform_remove(&pdev);
+            bar0[NV_RS_PBUS_BIND_STATUS_OFF / 4] = 0U;
+            assert(pdev.dev.mock_dev_refs == 1);
+            assert(pdev.dev.mock_inst_allocs == pdev.dev.mock_inst_frees + 1);
+            pdev.dev.pm_domain = NULL;
+            nv_rs_mock_fw_fail_idx = 3;
+            assert(nv_rs_platform_probe(&pdev) == -ENOENT);
+            assert(!nv_rs_mock_gpu_in_use && rst.deasserted == 0);
+            assert(pdev.dev.mock_dev_refs == 0);
+            assert(pdev.dev.mock_inst_allocs == pdev.dev.mock_inst_frees);
+
+            nv_rs_mock_fw_fail_idx = -1;
+            pdev.dev.mock_pm_stay_active = false;
+            tegra_gv11b_bringup = 0U;
+        }
     }
 
     nv_rs_platform_driver_unregister();

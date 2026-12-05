@@ -792,6 +792,9 @@ static void nv_rs_platform_reclaim_retained_for(struct device *dev, bool force_s
 static void nv_rs_platform_quiesce(struct nv_rs_platform_gpu *g)
 {
     struct device *dev;
+    bool reset_asserted_ok = false;
+    bool pm_suspended = false;
+    bool device_stopped;
 
     if (!g || !g->pdev)
         return;
@@ -802,8 +805,7 @@ static void nv_rs_platform_quiesce(struct nv_rs_platform_gpu *g)
     nv_rs_platform_release_gv11b_fw(g);
 
     if (g->reset_deasserted && g->rst_gpu) {
-        if (reset_control_assert(g->rst_gpu) == 0)
-            g->bar2_hw_written = false;
+        reset_asserted_ok = reset_control_assert(g->rst_gpu) == 0;
         g->reset_deasserted = false;
     }
     if (g->clk_fuse_on) {
@@ -820,10 +822,18 @@ static void nv_rs_platform_quiesce(struct nv_rs_platform_gpu *g)
     }
     if (g->pm_active) {
         pm_runtime_put_sync(dev);
-        if (pm_runtime_status_suspended(dev))
-            g->bar2_hw_written = false;
-        if (!g->bar2_hw_written)
-            nv_rs_platform_reclaim_retained_for(dev, true);
+        pm_suspended = pm_runtime_status_suspended(dev);
+    }
+    /*
+     * Retained instance blocks from earlier unbinds may still be the GPU's BAR2 target even when this
+     * binding never wrote BAR2, so free them only once reset or runtime suspend confirms the GPU stopped.
+     */
+    device_stopped = reset_asserted_ok || pm_suspended;
+    if (device_stopped) {
+        g->bar2_hw_written = false;
+        nv_rs_platform_reclaim_retained_for(dev, true);
+    }
+    if (g->pm_active) {
         pm_runtime_disable(dev);
         g->pm_active = false;
     }

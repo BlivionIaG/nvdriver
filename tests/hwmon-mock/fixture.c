@@ -25,6 +25,7 @@ static int mock_poll_publishes_limits; /* limits-only mirror inside the poll */
 static int mock_poll_publishes_power;  /* power-only mirror inside the poll */
 static int mock_fail_with_data;        /* failed poll still fills the sample */
 static void (*mock_on_unregister)(void);
+static void (*mock_on_poll)(void);
 
 void nv_rs_rmapi_node_lock(void) {}
 void nv_rs_rmapi_node_unlock(void) {}
@@ -32,6 +33,8 @@ void nv_rs_rmapi_node_unlock(void) {}
 int nv_rs_ga10x_hwmon_poll(u32 gpu_id, struct nv_rs_hwmon_sample *out)
 {
     mock_poll_calls++;
+    if (mock_on_poll)
+        mock_on_poll();
     /* No artificial clock advance: publications made from inside the
      * poll happen in the same jiffy as the poll start, exercising the
      * per-channel publication-sequence ordering. */
@@ -141,6 +144,7 @@ static void reset_slot(void)
     mock_poll_publishes_power = 0;
     mock_fail_with_data = 0;
     mock_on_unregister = NULL;
+    mock_on_poll = NULL;
     mock_set_hwmon_poll_ms(500);
     sample_temp(40000);
 }
@@ -571,6 +575,35 @@ static void test_unregister_drain_skips_poll_and_keeps_gpu_id(void)
     CHECK(slot->gpu_id == 0 && !slot->in_use, "slot released cleanly after unregister drain");
 }
 
+static void mark_removing_during_poll(void)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(&mock_dev);
+
+    if (slot)
+        WRITE_ONCE(slot->removing, true);
+}
+
+static void test_removal_during_failing_poll_returns_enodata(void)
+{
+    struct nv_rs_hwmon_slot *slot;
+
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 22) == 0, "register mid-poll slot");
+    slot = dev_get_drvdata(&mock_dev);
+    mock_jiffies += 1000;
+    CHECK(read_temp() == 40000, "initial cached reading valid");
+
+    mock_jiffies += 600;
+    mock_poll_rc = -5;
+    mock_on_poll = mark_removing_during_poll;
+    CHECK(read_temp() == -ENODATA, "failing poll during removal returns -ENODATA");
+    mock_on_poll = NULL;
+    CHECK((atomic_read(&slot->valid_mask) & NV_RS_HWMON_VALID_TEMP) == 0,
+          "failing poll during removal invalidates valid_mask");
+    WRITE_ONCE(slot->removing, false);
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 static int failures;
@@ -630,6 +663,7 @@ int main(void)
     test_cold_start_acquires_immediately();
     test_stale_and_dormant_channels_never_serve_beyond_the_bound();
     test_unregister_drain_skips_poll_and_keeps_gpu_id();
+    test_removal_during_failing_poll_returns_enodata();
 #else
     test_disabled_hwmon_stubs();
 #endif

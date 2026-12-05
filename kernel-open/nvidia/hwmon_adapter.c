@@ -231,6 +231,12 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
     spin_unlock_irqrestore(&slot->sample_lock, flags);
     rc = nv_rs_ga10x_hwmon_poll(gpu_id, &sample);
     if (READ_ONCE(slot->removing)) {
+        if (rc != 0 && rc != -ENODEV) {
+            spin_lock_irqsave(&slot->sample_lock, flags);
+            for (i = 0; i < NV_RS_HWMON_LIVE_COUNT; i++)
+                atomic_andnot(nv_rs_hwmon_live_bits[i], &slot->valid_mask);
+            spin_unlock_irqrestore(&slot->sample_lock, flags);
+        }
         nv_rs_rmapi_node_unlock();
         mutex_unlock(&slot->poll_lock);
         return;
@@ -340,7 +346,13 @@ static int nv_rs_hwmon_read_live(struct nv_rs_hwmon_slot *slot, int idx,
     long value = 0;
 
     nv_rs_hwmon_maybe_refresh(slot);
+    if (READ_ONCE(slot->removing))
+        return -ENODATA;
     spin_lock_irqsave(&slot->sample_lock, flags);
+    if (READ_ONCE(slot->removing)) {
+        spin_unlock_irqrestore(&slot->sample_lock, flags);
+        return -ENODATA;
+    }
     mask = (u32)atomic_read(&slot->valid_mask);
     stamp = slot->live_stamps[idx];
     switch (idx) {

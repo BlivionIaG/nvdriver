@@ -7,6 +7,17 @@
 #define NV_RS_PLATFORM_HOST_FIXTURE 1
 #include "platform_driver.c"
 
+static inline int nv_rs_mock_fire_irq(unsigned int idx)
+{
+    irqreturn_t rc;
+    if (idx >= 2 || !nv_rs_mock_irqs[idx].active || !nv_rs_mock_irqs[idx].top)
+        return -ENOENT;
+    rc = nv_rs_mock_irqs[idx].top(nv_rs_mock_irqs[idx].irq, nv_rs_mock_irqs[idx].dev_id);
+    if (rc == IRQ_WAKE_THREAD && nv_rs_mock_irqs[idx].thread)
+        return nv_rs_mock_irqs[idx].thread(nv_rs_mock_irqs[idx].irq, nv_rs_mock_irqs[idx].dev_id);
+    return rc;
+}
+
 /* Host shims for testing rmapi_plat_io.h directly alongside platform_driver.c. */
 typedef int64_t loff_t;
 typedef unsigned int vm_fault_t;
@@ -211,6 +222,15 @@ static void test_platform_io_vma_revocation(void)
     assert(nv_rs_mock_vma_allocs == 0);
 }
 
+static const u32 *nv_rs_mock_bar2_addr;
+static u32 nv_rs_mock_bar2_read_mask = 0xffffffffU;
+static u32 nv_rs_mock_test_readl(const volatile void *addr, u32 raw)
+{
+    if (addr == (const volatile void *)nv_rs_mock_bar2_addr)
+        return raw & nv_rs_mock_bar2_read_mask;
+    return raw;
+}
+
 static void put32(u8 *b, size_t off, u32 v) {
     b[off] = (u8)(v & 0xffU);
     b[off + 1] = (u8)((v >> 8) & 0xffU);
@@ -275,7 +295,6 @@ int main(void) {
     assert(nv_rs_mock_hwmon_registered == 1);
     assert(nv_rs_mock_hwmon_gpu_id == NV_RS_PLAT_GPU_ID);
     assert(nv_rs_mock_hwmon_cap_mw == 15000U && nv_rs_mock_hwmon_tmax == 95U && nv_rs_mock_hwmon_tcrit == 105U);
-    assert(nv_rs_mock_hwmon_sample.gpc_mhz == 675U);
     assert(nv_rs_mock_rmapi_early_read_rc == 0 && nv_rs_mock_rmapi_early_boot42 == 0x15b000a2U);
     assert(nv_rs_mock_rmapi_desc.domain == NV_RS_PLAT_DOMAIN);
     assert(nv_rs_mock_rmapi_desc.device == NV_RS_GV11B_PCI_DEVICE);
@@ -289,6 +308,10 @@ int main(void) {
     assert(nv_rs_platform_read32(g, 0x101, &val) == -EINVAL);
     assert(nv_rs_platform_read32(g, 0x2000, &val) == -ERANGE);
 
+    bar0[NV_RS_PMC_INTR_EN_0_OFF / 4] = 0U;
+    bar0[NV_RS_PMC_INTR_EN_1_OFF / 4] = 0U;
+    bar0[NV_RS_PMC_INTR_EN_CLEAR_0 / 4] = 0U;
+    bar0[NV_RS_PMC_INTR_EN_CLEAR_1 / 4] = 0U;
     nv_rs_platform_remove(&pdev);
     assert(nv_rs_mock_rmapi_registered == 0);
     assert(nv_rs_mock_hwmon_registered == 0);
@@ -297,6 +320,8 @@ int main(void) {
     assert(c_gpu.enabled == 0 && c_pwr.enabled == 0 && c_fuse.enabled == 0);
     assert(rst.deasserted == 0);
     assert(!pdev.dev.pm_enabled && pdev.dev.pm_usage == 0);
+    assert(bar0[NV_RS_PMC_INTR_EN_0_OFF / 4] == 0U && bar0[NV_RS_PMC_INTR_EN_1_OFF / 4] == 0U);
+    assert(bar0[NV_RS_PMC_INTR_EN_CLEAR_0 / 4] == 0U && bar0[NV_RS_PMC_INTR_EN_CLEAR_1 / 4] == 0U);
 
     /* RMAPI add failure must roll back the reader kref cleanly without leaking g. */
     nv_rs_mock_rmapi_add_fail = -ENOSPC;
@@ -306,21 +331,33 @@ int main(void) {
     nv_rs_mock_rmapi_add_fail = 0;
     assert(!nv_rs_mock_gpu_in_use);
 
-    /* All-ones BOOT_0 read must fail probe cleanly even if BOOT_42 looks valid. */
+    /* Deferred optional nonstall IRQ must propagate -EPROBE_DEFER with full rollback. */
+    pdev.irqs[1] = -EPROBE_DEFER;
+    assert(nv_rs_platform_probe(&pdev) == -EPROBE_DEFER);
+    pdev.irqs[1] = 71;
+    assert(!nv_rs_mock_gpu_in_use);
+    assert(c_gpu.enabled == 0 && c_pwr.enabled == 0 && c_fuse.enabled == 0);
+    assert(rst.deasserted == 0 && !pdev.dev.pm_enabled && pdev.dev.pm_usage == 0);
+
+    /* All-ones BOOT_0 read must fail probe cleanly even if BOOT_42 looks valid, without touching PMC IRQ regs. */
+    bar0[NV_RS_PMC_INTR_EN_CLEAR_0 / 4] = 0U;
+    bar0[NV_RS_PMC_INTR_EN_CLEAR_1 / 4] = 0U;
     bar0[0] = U32_MAX;
     bar0[0xa00 / 4] = 0x15b000a2U;
     assert(nv_rs_platform_probe(&pdev) == -ENODEV);
     assert(nv_rs_mock_rmapi_registered == 0);
     assert(!nv_rs_mock_gpu_in_use);
     assert(c_gpu.enabled == 0 && rst.deasserted == 0 && !pdev.dev.pm_enabled);
+    assert(bar0[NV_RS_PMC_INTR_EN_CLEAR_0 / 4] == 0U && bar0[NV_RS_PMC_INTR_EN_CLEAR_1 / 4] == 0U);
 
-    /* Non-GV11B chip tuple must fail probe cleanly with full rollback. */
+    /* Non-GV11B chip tuple must fail probe cleanly with full rollback and no PMC IRQ writes. */
     bar0[0] = 0x15b000a2U;
     bar0[0xa00 / 4] = 0x140000a1U;
     assert(nv_rs_platform_probe(&pdev) == -ENODEV);
     assert(nv_rs_mock_rmapi_registered == 0);
     assert(!nv_rs_mock_gpu_in_use);
     assert(c_gpu.enabled == 0 && rst.deasserted == 0 && !pdev.dev.pm_enabled);
+    assert(bar0[NV_RS_PMC_INTR_EN_CLEAR_0 / 4] == 0U && bar0[NV_RS_PMC_INTR_EN_CLEAR_1 / 4] == 0U);
 
     /* Tegra genpd (pm_domain != NULL) owns GPU reset via MRQ_PG; direct reset_control is skipped. */
     {
@@ -336,7 +373,7 @@ int main(void) {
         assert(!nv_rs_mock_gpu_in_use);
     }
 
-    /* PR-C2: GV11B firmware bundle load/rollback, sysmem BAR2 bind, and platform IRQs. */
+    /* GV11B firmware bundle load/rollback, sysmem BAR2 bind, and platform IRQs. */
     {
         static u8 acr_buf[24832];
         static u8 pmu_bl_buf[1280];
@@ -436,30 +473,78 @@ int main(void) {
         assert(bar2_reg == (0xc0000000U | (2U << 28) | (u32)(inst_dma >> 12)));
         assert(inst_page[0] == 0 && inst_page[4095] == 0);
 
-        /* Platform IRQs mask NV_PMC_INTR_EN_CLEAR_{0,1} on fire without XVE EOI. */
+        /* Platform IRQs mask EN_CLEAR (0x180/0x184) in top-half; bottom-half re-arms cleared
+         * sources via EN_SET (0x160/0x164) and quarantines still-pending sources. */
         assert(nv_rs_platform_irq_register(g) == 0);
         assert(nv_rs_mock_irqs[0].active && nv_rs_mock_irqs[1].active);
         bar0[NV_RS_PMC_INTR_EN_CLEAR_0 / 4] = 0;
         bar0[NV_RS_PMC_INTR_EN_CLEAR_1 / 4] = 0;
+        bar0[NV_RS_PMC_INTR_EN_SET_0 / 4] = 0;
+        bar0[NV_RS_PMC_INTR_EN_SET_1 / 4] = 0;
         bar0[NV_RS_PMC_INTR_0_OFF / 4] = 0x00000101U;
-        bar0[NV_RS_PMC_INTR_1_OFF / 4] = 0x00000020U;
-        assert(nv_rs_mock_fire_irq(0) == IRQ_HANDLED);
-        assert(nv_rs_mock_fire_irq(1) == IRQ_HANDLED);
+        assert(nv_rs_mock_irqs[0].top(nv_rs_mock_irqs[0].irq, nv_rs_mock_irqs[0].dev_id) == IRQ_WAKE_THREAD);
         assert(bar0[NV_RS_PMC_INTR_EN_CLEAR_0 / 4] == 0x00000101U);
+        bar0[NV_RS_PMC_INTR_0_OFF / 4] = 0U;
+        assert(nv_rs_mock_irqs[0].thread(nv_rs_mock_irqs[0].irq, nv_rs_mock_irqs[0].dev_id) == IRQ_HANDLED);
+        assert(bar0[NV_RS_PMC_INTR_EN_SET_0 / 4] == 0x00000101U);
+        assert(g->irq_stuck_stall == 0U);
+
+        bar0[NV_RS_PMC_INTR_1_OFF / 4] = 0x00000020U;
+        assert(nv_rs_mock_fire_irq(1) == IRQ_HANDLED);
         assert(bar0[NV_RS_PMC_INTR_EN_CLEAR_1 / 4] == 0x00000020U);
+        assert(bar0[NV_RS_PMC_INTR_EN_SET_1 / 4] == 0U);
+        assert(g->irq_stuck_nonstall == 0x00000020U);
         assert(nv_rs_platform_irq_count(g) == 2UL);
 
-        /* remove() tears down IRQs, instance block, hwmon, and all firmware blobs cleanly. */
+        /* BAR2 bind rejects pending BIND_STATUS timeout and missing virtual-mode bit (bit 31). */
+        bar0[NV_RS_PBUS_BIND_STATUS_OFF / 4] = NV_RS_PBUS_BIND_STATUS_BAR2_MASK;
+        assert(nv_rs_platform_bind_bar2(g) == -ETIMEDOUT);
+        assert(!g->bar2_bound && g->bar2_hw_written);
+        bar0[NV_RS_PBUS_BIND_STATUS_OFF / 4] = 0U;
+
+        nv_rs_mock_bar2_addr = &bar0[NV_RS_PBUS_BAR2_BLOCK_OFF / 4];
+        nv_rs_mock_bar2_read_mask = 0x7fffffffU;
+        nv_rs_mock_readl_hook = nv_rs_mock_test_readl;
+        assert(nv_rs_platform_bind_bar2(g) == -EIO);
+        assert(!g->bar2_bound && g->bar2_hw_written);
+        nv_rs_mock_readl_hook = NULL;
+        nv_rs_mock_bar2_read_mask = 0xffffffffU;
+        nv_rs_mock_bar2_addr = NULL;
+
+        /* remove() masks IRQs (0x180/0x184), unbinds BAR2 before dma_free_coherent + after PM off,
+         * releases hwmon and all firmware blobs cleanly. */
+        pdev.dev.mock_free_saw_bar2_unbound = false;
+        pdev.dev.mock_free_saw_pm_off = false;
         nv_rs_platform_remove(&pdev);
         assert(!nv_rs_mock_gpu_in_use);
+        assert(bar0[NV_RS_PMC_INTR_EN_CLEAR_0 / 4] == NV_RS_PMC_INTR_EN_CLEAR_ALL);
+        assert(bar0[NV_RS_PMC_INTR_EN_CLEAR_1 / 4] == NV_RS_PMC_INTR_EN_CLEAR_ALL);
+        assert((bar0[NV_RS_PBUS_BAR2_BLOCK_OFF / 4] & NV_RS_PBUS_BAR2_BLOCK_MODE_BIT) == 0U);
+        assert(pdev.dev.mock_free_saw_bar2_unbound && pdev.dev.mock_free_saw_pm_off);
         assert(nv_rs_mock_hwmon_registered == 0);
         assert(nv_rs_mock_fw_held == 0);
         assert(!nv_rs_mock_irqs[0].active && !nv_rs_mock_irqs[1].active);
         assert(pdev.dev.mock_inst_allocs == pdev.dev.mock_inst_frees);
 
+        /* tegra_gv11b_bringup=1 loads FW + allocs inst block + registers IRQs without binding BAR2. */
+        bar0[NV_RS_PBUS_BAR2_BLOCK_OFF / 4] = 0U;
+        bar0[NV_RS_PBUS_BIND_STATUS_OFF / 4] = 0U;
+        tegra_gv11b_bringup = 1U;
+        assert(nv_rs_platform_probe(&pdev) == 0);
+        g = (struct nv_rs_platform_gpu *)platform_get_drvdata(&pdev);
+        assert(g != NULL && g->fw_loaded && !g->bar2_bound && !g->bar2_hw_written);
+        assert(bar0[NV_RS_PBUS_BAR2_BLOCK_OFF / 4] == 0U);
+        assert(nv_rs_mock_fw_held == NV_RS_GV11B_FW_COUNT);
+        assert(nv_rs_mock_irqs[0].active && nv_rs_mock_irqs[1].active);
+        nv_rs_platform_remove(&pdev);
+        assert(!nv_rs_mock_gpu_in_use && nv_rs_mock_fw_held == 0 && !nv_rs_mock_irqs[0].active);
+        assert(pdev.dev.mock_inst_allocs == pdev.dev.mock_inst_frees);
+
         /* tegra_gv11b_bringup=2 performs FW + sysmem BAR2 alloc/bind + IRQ during probe. */
         bar0[NV_RS_PBUS_BAR2_BLOCK_OFF / 4] = 0U;
         tegra_gv11b_bringup = 2U;
+        pdev.dev.mock_free_saw_bar2_unbound = false;
+        pdev.dev.mock_free_saw_pm_off = false;
         assert(nv_rs_platform_probe(&pdev) == 0);
         g = (struct nv_rs_platform_gpu *)platform_get_drvdata(&pdev);
         assert(g != NULL && g->fw_loaded && g->bar2_bound);
@@ -470,6 +555,18 @@ int main(void) {
         nv_rs_platform_remove(&pdev);
         assert(!nv_rs_mock_gpu_in_use && nv_rs_mock_fw_held == 0 && nv_rs_mock_hwmon_registered == 0);
         assert(nv_rs_mock_rmapi_registered == 0 && !nv_rs_mock_irqs[0].active);
+        assert((bar0[NV_RS_PBUS_BAR2_BLOCK_OFF / 4] & NV_RS_PBUS_BAR2_BLOCK_MODE_BIT) == 0U);
+        assert(pdev.dev.mock_free_saw_bar2_unbound && pdev.dev.mock_free_saw_pm_off);
+
+        /* A BAR2 bind failure during bringup=2 after FW + DMA + IRQ setup rolls back everything. */
+        pdev.res[0].end = 0x17000fffULL;
+        assert(nv_rs_platform_probe(&pdev) == -ERANGE);
+        pdev.res[0].end = 0x17001fffULL;
+        assert(nv_rs_mock_fw_held == 0);
+        assert(pdev.dev.mock_inst_allocs == pdev.dev.mock_inst_frees);
+        assert(!nv_rs_mock_irqs[0].active && !nv_rs_mock_irqs[1].active);
+        assert(!nv_rs_mock_gpu_in_use && nv_rs_mock_hwmon_registered == 0 && nv_rs_mock_rmapi_registered == 0);
+        assert(c_gpu.enabled == 0 && rst.deasserted == 0 && !pdev.dev.pm_enabled && pdev.dev.pm_usage == 0);
 
         /* A firmware load error during tegra_gv11b_bringup probe rolls back hwmon, RMAPI, power, and clocks cleanly. */
         nv_rs_mock_fw_fail_idx = 3;

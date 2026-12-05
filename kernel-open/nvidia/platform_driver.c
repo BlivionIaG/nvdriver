@@ -37,6 +37,12 @@ typedef uint64_t resource_size_t;
 #ifndef ERANGE
 #define ERANGE 34
 #endif
+#ifndef ETIMEDOUT
+#define ETIMEDOUT 110
+#endif
+#ifndef EPROBE_DEFER
+#define EPROBE_DEFER 517
+#endif
 #ifndef U32_MAX
 #define U32_MAX UINT32_MAX
 #endif
@@ -74,7 +80,6 @@ typedef int irqreturn_t;
 typedef irqreturn_t (*irq_handler_t)(int, void *);
 typedef struct { int counter; } atomic_t;
 static inline int atomic_read(const atomic_t *v) { return v->counter; }
-static inline void atomic_set(atomic_t *v, int i) { v->counter = i; }
 static inline void atomic_inc(atomic_t *v) { v->counter++; }
 #include "platform_driver.h"
 #include "rmapi_node.h"
@@ -95,6 +100,17 @@ struct mutex { int locked; };
 static inline void mutex_init(struct mutex *m) { m->locked = 0; }
 static inline void mutex_lock(struct mutex *m) { m->locked = 1; }
 static inline void mutex_unlock(struct mutex *m) { m->locked = 0; }
+typedef struct { int locked; } spinlock_t;
+static inline void spin_lock_init(spinlock_t *l) { l->locked = 0; }
+#define spin_lock_irqsave(lock, flags) \
+    do { (flags) = 0; (lock)->locked = 1; } while (0)
+#define spin_unlock_irqrestore(lock, flags) \
+    do { (void)(flags); (lock)->locked = 0; } while (0)
+static inline void usleep_range(unsigned long min, unsigned long max)
+{
+    (void)min;
+    (void)max;
+}
 
 struct of_device_id { const char *compatible; };
 struct resource { resource_size_t start; resource_size_t end; unsigned long flags; };
@@ -111,7 +127,10 @@ struct device {
     dma_addr_t mock_inst_dma;
     int mock_inst_allocs;
     int mock_inst_frees;
+    bool mock_free_saw_bar2_unbound;
+    bool mock_free_saw_pm_off;
 };
+static void nv_rs_mock_record_dma_free(struct device *dev);
 struct firmware {
     size_t size;
     const u8 *data;
@@ -156,8 +175,10 @@ static void dma_free_coherent(struct device *dev, size_t size, void *cpu_addr, d
 {
     (void)size;
     (void)dma_handle;
-    if (dev && cpu_addr && dev->mock_inst_frees < dev->mock_inst_allocs)
+    if (dev && cpu_addr && dev->mock_inst_frees < dev->mock_inst_allocs) {
+        nv_rs_mock_record_dma_free(dev);
         dev->mock_inst_frees++;
+    }
 }
 struct nv_rs_mock_irq_slot {
     bool active;
@@ -198,16 +219,6 @@ static void free_irq(unsigned int irq, void *dev_id)
             nv_rs_mock_irqs[idx].dev_id = NULL;
         }
     }
-}
-static inline int nv_rs_mock_fire_irq(unsigned int idx)
-{
-    irqreturn_t rc;
-    if (idx >= 2 || !nv_rs_mock_irqs[idx].active || !nv_rs_mock_irqs[idx].top)
-        return -ENOENT;
-    rc = nv_rs_mock_irqs[idx].top(nv_rs_mock_irqs[idx].irq, nv_rs_mock_irqs[idx].dev_id);
-    if (rc == IRQ_WAKE_THREAD && nv_rs_mock_irqs[idx].thread)
-        return nv_rs_mock_irqs[idx].thread(nv_rs_mock_irqs[idx].irq, nv_rs_mock_irqs[idx].dev_id);
-    return rc;
 }
 /* Host-fixture stand-ins for the Rust validators in src/nvidia/kernel/gv11b_platform.rs;
  * limits mirror the constants of src/nvidia/src/gpu/gv11b_fw.rs and mmu/bar2.rs. */
@@ -371,7 +382,6 @@ static inline struct clk *devm_clk_get_optional(struct device *dev, const char *
 }
 static inline int clk_prepare_enable(struct clk *c) { if (c) c->enabled++; return 0; }
 static inline void clk_disable_unprepare(struct clk *c) { if (c && c->enabled > 0) c->enabled--; }
-static inline unsigned long clk_get_rate(struct clk *c) { return c ? c->rate_hz : 0UL; }
 static inline struct reset_control *devm_reset_control_get_optional(struct device *dev, const char *id)
 {
     struct platform_device *pdev = (struct platform_device *)((char *)dev - offsetof(struct platform_device, dev));
@@ -394,13 +404,27 @@ static inline int platform_get_irq_optional(struct platform_device *pdev, unsign
     if ((int)num >= pdev->num_irqs) return -ENXIO;
     return pdev->irqs[num];
 }
+static u32 (*nv_rs_mock_readl_hook)(const volatile void *addr, u32 raw);
 static inline u32 readl(const volatile void __iomem *addr)
 {
-    return *(const volatile u32 *)addr;
+    u32 raw = *(const volatile u32 *)addr;
+    return nv_rs_mock_readl_hook ? nv_rs_mock_readl_hook(addr, raw) : raw;
 }
 static inline void writel(u32 val, volatile void __iomem *addr)
 {
     *(volatile u32 *)addr = val;
+}
+static void nv_rs_mock_record_dma_free(struct device *dev)
+{
+    struct platform_device *pdev = (struct platform_device *)((char *)dev - offsetof(struct platform_device, dev));
+    const u32 *bar0 = (const u32 *)pdev->mmio_bar0;
+    bool unbound = true;
+
+    if (bar0 && pdev->num_resources > 0 &&
+        resource_size(&pdev->res[0]) >= NV_RS_PBUS_BAR2_BLOCK_OFF + 4U)
+        unbound = (bar0[NV_RS_PBUS_BAR2_BLOCK_OFF / 4U] & NV_RS_PBUS_BAR2_BLOCK_MODE_BIT) == 0U;
+    dev->mock_free_saw_bar2_unbound = unbound;
+    dev->mock_free_saw_pm_off = (dev->pm_usage == 0);
 }
 static int nv_rs_mock_plat_registered;
 static inline int platform_driver_register(struct platform_driver *drv)
@@ -467,19 +491,10 @@ void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)
     if (rel)
         rel(cookie);
 }
-#define NV_RS_HWMON_VALID_POWER_CAP (1u << 4)
-#define NV_RS_HWMON_VALID_GPC_CLK   (1u << 6)
-struct nv_rs_hwmon_sample {
-    u32 valid_mask;
-    s32 temp_mc, temp_max_mc, temp_crit_mc;
-    u64 power_uw, power_cap_uw;
-    u32 volt_mv, gpc_mhz, mem_mhz, gpu_util_pct, mem_util_pct, pstate;
-};
 static int nv_rs_mock_hwmon_registered;
 static int nv_rs_mock_hwmon_fail;
 static u32 nv_rs_mock_hwmon_gpu_id;
 static u32 nv_rs_mock_hwmon_cap_mw, nv_rs_mock_hwmon_tmax, nv_rs_mock_hwmon_tcrit;
-static struct nv_rs_hwmon_sample nv_rs_mock_hwmon_sample;
 static int nv_rs_hwmon_register_dev(struct device *dev, u32 gpu_id)
 {
     (void)dev;
@@ -503,14 +518,10 @@ static void nv_rs_hwmon_set_limits(u32 gpu_id, u32 cap_mw, u32 tmax, u32 tcrit)
         nv_rs_mock_hwmon_tcrit = tcrit;
     }
 }
-static void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *s)
-{
-    if (s && gpu_id == nv_rs_mock_hwmon_gpu_id)
-        nv_rs_mock_hwmon_sample = *s;
-}
 #else
 #include <linux/atomic.h>
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/interrupt.h>
@@ -526,6 +537,7 @@ static void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sampl
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/version.h>
 #include "hwmon_adapter.h"
 #include "platform_driver.h"
@@ -558,11 +570,10 @@ static const char *nv_rs_gv11b_fw_path(unsigned int idx)
 #define NV_RS_PLAT_MIN_BAR0    0xa04U
 #define NV_RS_GV11B_SIG_BYTES  108U
 #define NV_RS_GV11B_PMU_BL_MAX (64U * 1024U)
+#define NV_RS_PBUS_BIND_POLL_LIMIT 1000U
 #define NV_RS_GV11B_HWMON_POWER_CAP_MW 15000U
 #define NV_RS_GV11B_HWMON_TEMP_MAX_C   95U
 #define NV_RS_GV11B_HWMON_TEMP_CRIT_C  105U
-#define NV_RS_UW_PER_MW                1000ULL
-#define NV_RS_HZ_PER_MHZ               1000000UL
 
 static bool tegra_gv11b = false;
 module_param(tegra_gv11b, bool, 0400);
@@ -598,9 +609,17 @@ struct nv_rs_platform_gpu {
     void *inst_cpu;
     dma_addr_t inst_dma;
     u32 bar2_block_reg;
+    bool bar2_hw_written;
     bool bar2_bound;
+    bool irq_hw_owned;
+    bool irq_stopping;
     bool irq_stall_registered;
     bool irq_nonstall_registered;
+    spinlock_t irq_lock;
+    u32 irq_masked_stall;
+    u32 irq_masked_nonstall;
+    u32 irq_stuck_stall;
+    u32 irq_stuck_nonstall;
     atomic_t irq_events;
     bool pm_active;
     bool clk_gpu_on;
@@ -654,6 +673,44 @@ static void nv_rs_platform_rmapi_release(void *cookie)
         kref_put(&g->refcount, nv_rs_platform_free);
 }
 
+static int nv_rs_platform_wait_bar2_bind_raw(struct nv_rs_platform_gpu *g)
+{
+    unsigned int i;
+
+    if (!g || !g->bar0 || g->bar0_len < NV_RS_PBUS_BAR2_BLOCK_OFF + 4U)
+        return -ERANGE;
+    for (i = 0; i < NV_RS_PBUS_BIND_POLL_LIMIT; i++) {
+        u32 status = readl((const volatile char __iomem *)g->bar0 + NV_RS_PBUS_BIND_STATUS_OFF);
+        if ((status & NV_RS_PBUS_BIND_STATUS_BAR2_MASK) == 0U)
+            return 0;
+        usleep_range(10U, 20U);
+    }
+    return -ETIMEDOUT;
+}
+
+static int nv_rs_platform_unbind_bar2(struct nv_rs_platform_gpu *g)
+{
+    u32 val;
+    int err;
+
+    if (!g || (!g->bar2_bound && !g->bar2_hw_written))
+        return 0;
+    if (!g->bar0 || g->bar0_len < NV_RS_PBUS_BAR2_BLOCK_OFF + 4U)
+        return -ERANGE;
+
+    val = readl((const volatile char __iomem *)g->bar0 + NV_RS_PBUS_BAR2_BLOCK_OFF);
+    writel(val & ~NV_RS_PBUS_BAR2_BLOCK_MODE_BIT,
+           (volatile char __iomem *)g->bar0 + NV_RS_PBUS_BAR2_BLOCK_OFF);
+    (void)readl((const volatile char __iomem *)g->bar0 + NV_RS_PBUS_BAR2_BLOCK_OFF);
+    err = nv_rs_platform_wait_bar2_bind_raw(g);
+    g->bar2_bound = false;
+    if (err == 0)
+        g->bar2_hw_written = false;
+    else if (g->pdev)
+        dev_warn(&g->pdev->dev, "nvidia_rs: GV11B BAR2 unbind incomplete (%d)\n", err);
+    return err;
+}
+
 static void nv_rs_platform_quiesce(struct nv_rs_platform_gpu *g)
 {
     struct device *dev;
@@ -663,7 +720,7 @@ static void nv_rs_platform_quiesce(struct nv_rs_platform_gpu *g)
     dev = &g->pdev->dev;
 
     nv_rs_platform_irq_unregister(g);
-    nv_rs_platform_free_inst_block(g);
+    nv_rs_platform_unbind_bar2(g);
     nv_rs_platform_release_gv11b_fw(g);
 
     if (g->reset_deasserted && g->rst_gpu) {
@@ -687,6 +744,7 @@ static void nv_rs_platform_quiesce(struct nv_rs_platform_gpu *g)
         pm_runtime_disable(dev);
         g->pm_active = false;
     }
+    nv_rs_platform_free_inst_block(g);
 }
 
 void nv_rs_platform_release_gv11b_fw(struct nv_rs_platform_gpu *g)
@@ -771,6 +829,15 @@ void nv_rs_platform_free_inst_block(struct nv_rs_platform_gpu *g)
 {
     if (!g || !g->pdev)
         return;
+    if ((g->bar2_bound || g->bar2_hw_written) && nv_rs_platform_unbind_bar2(g) < 0) {
+        dev_warn(&g->pdev->dev,
+                 "nvidia_rs: keeping GV11B BAR2 instance block pinned after unbind failure\n");
+        g->inst_cpu = NULL;
+        g->inst_dma = 0;
+        g->bar2_block_reg = 0;
+        g->bar2_bound = false;
+        return;
+    }
     if (g->inst_cpu) {
         dma_free_coherent(&g->pdev->dev, NV_RS_GV11B_INST_BLOCK_BYTES,
                           g->inst_cpu, g->inst_dma);
@@ -778,6 +845,7 @@ void nv_rs_platform_free_inst_block(struct nv_rs_platform_gpu *g)
     }
     g->inst_dma = 0;
     g->bar2_block_reg = 0;
+    g->bar2_hw_written = false;
     g->bar2_bound = false;
 }
 
@@ -818,6 +886,8 @@ int nv_rs_platform_alloc_inst_block(struct nv_rs_platform_gpu *g, u64 *dma_out, 
 int nv_rs_platform_bind_bar2(struct nv_rs_platform_gpu *g)
 {
     u32 readback = 0;
+    u32 status = 0;
+    unsigned int i;
     int err;
 
     if (!g || !g->pdev || !g->bar2_block_reg)
@@ -827,11 +897,26 @@ int nv_rs_platform_bind_bar2(struct nv_rs_platform_gpu *g)
     err = nv_rs_platform_write32(g, NV_RS_PBUS_BAR2_BLOCK_OFF, g->bar2_block_reg);
     if (err < 0)
         return err;
+    g->bar2_hw_written = true;
+
+    for (i = 0; i < NV_RS_PBUS_BIND_POLL_LIMIT; i++) {
+        err = nv_rs_platform_read32(g, NV_RS_PBUS_BIND_STATUS_OFF, &status);
+        if (err < 0)
+            return err;
+        if ((status & NV_RS_PBUS_BIND_STATUS_BAR2_MASK) == 0U)
+            break;
+        usleep_range(10U, 20U);
+    }
+    if ((status & NV_RS_PBUS_BIND_STATUS_BAR2_MASK) != 0U) {
+        dev_err(&g->pdev->dev,
+                "nvidia_rs: GV11B BAR2 bind timeout status=0x%08x\n", status);
+        return -ETIMEDOUT;
+    }
+
     err = nv_rs_platform_read32(g, NV_RS_PBUS_BAR2_BLOCK_OFF, &readback);
     if (err < 0)
         return err;
-    if ((readback & NV_RS_PBUS_BAR2_BLOCK_READBACK_MASK) !=
-        (g->bar2_block_reg & NV_RS_PBUS_BAR2_BLOCK_READBACK_MASK)) {
+    if (readback != g->bar2_block_reg) {
         dev_err(&g->pdev->dev,
                 "nvidia_rs: GV11B BAR2 bind mismatch wrote=0x%08x read=0x%08x\n",
                 g->bar2_block_reg, readback);
@@ -841,46 +926,116 @@ int nv_rs_platform_bind_bar2(struct nv_rs_platform_gpu *g)
     return 0;
 }
 
+static void nv_rs_platform_mask_all_irqs(struct nv_rs_platform_gpu *g)
+{
+    if (!g || !g->bar0 || g->bar0_len < NV_RS_PMC_INTR_EN_CLEAR_1 + 4U)
+        return;
+    writel(NV_RS_PMC_INTR_EN_CLEAR_ALL,
+           (volatile char __iomem *)g->bar0 + NV_RS_PMC_INTR_EN_CLEAR_0);
+    writel(NV_RS_PMC_INTR_EN_CLEAR_ALL,
+           (volatile char __iomem *)g->bar0 + NV_RS_PMC_INTR_EN_CLEAR_1);
+    (void)readl((const volatile char __iomem *)g->bar0 + NV_RS_PMC_INTR_EN_0_OFF);
+    (void)readl((const volatile char __iomem *)g->bar0 + NV_RS_PMC_INTR_EN_1_OFF);
+}
+
 /* Platform IRQ top-half: reads NV_PMC_INTR_{0,1} and masks EN_CLEAR without touching PCIe XVE. */
 static irqreturn_t nv_rs_platform_irq_top(int irq, void *cookie)
 {
     struct nv_rs_platform_gpu *g = (struct nv_rs_platform_gpu *)cookie;
-    u32 intr_off, clear_off, pending;
+    u32 intr_off, en_off, clear_off, pending;
+    u32 *masked_ptr;
+    unsigned long flags;
 
-    if (!g || READ_ONCE(g->removed) || !g->bar0)
+    if (!g || READ_ONCE(g->removed) || READ_ONCE(g->irq_stopping) || !g->bar0)
         return IRQ_NONE;
     if (g->bar0_len < NV_RS_PMC_INTR_EN_CLEAR_1 + 4U)
         return IRQ_NONE;
     if (irq == g->irq_nonstall && g->irq_nonstall > 0) {
         intr_off = NV_RS_PMC_INTR_1_OFF;
+        en_off = NV_RS_PMC_INTR_EN_1_OFF;
         clear_off = NV_RS_PMC_INTR_EN_CLEAR_1;
+        masked_ptr = &g->irq_masked_nonstall;
     } else {
         intr_off = NV_RS_PMC_INTR_0_OFF;
+        en_off = NV_RS_PMC_INTR_EN_0_OFF;
         clear_off = NV_RS_PMC_INTR_EN_CLEAR_0;
+        masked_ptr = &g->irq_masked_stall;
     }
     pending = readl((const volatile char __iomem *)g->bar0 + intr_off);
     if (!pending)
         return IRQ_NONE;
     writel(pending, (volatile char __iomem *)g->bar0 + clear_off);
+    (void)readl((const volatile char __iomem *)g->bar0 + en_off);
+    spin_lock_irqsave(&g->irq_lock, flags);
+    *masked_ptr |= pending;
+    spin_unlock_irqrestore(&g->irq_lock, flags);
     atomic_inc(&g->irq_events);
     return IRQ_WAKE_THREAD;
 }
 
+/* Re-arm cleared sources via EN_SET; quarantine sources still asserted to prevent IRQ storms. */
 static irqreturn_t nv_rs_platform_irq_thread(int irq, void *cookie)
 {
-    (void)irq;
-    (void)cookie;
+    struct nv_rs_platform_gpu *g = (struct nv_rs_platform_gpu *)cookie;
+    u32 intr_off, en_off, set_off;
+    u32 *masked_ptr;
+    u32 *stuck_ptr;
+    u32 masked, still_pending, rearm;
+    unsigned long flags;
+
+    if (!g || READ_ONCE(g->removed) || READ_ONCE(g->irq_stopping) || !g->bar0)
+        return IRQ_HANDLED;
+    if (g->bar0_len < NV_RS_PMC_INTR_EN_CLEAR_1 + 4U)
+        return IRQ_HANDLED;
+    if (irq == g->irq_nonstall && g->irq_nonstall > 0) {
+        intr_off = NV_RS_PMC_INTR_1_OFF;
+        en_off = NV_RS_PMC_INTR_EN_1_OFF;
+        set_off = NV_RS_PMC_INTR_EN_SET_1;
+        masked_ptr = &g->irq_masked_nonstall;
+        stuck_ptr = &g->irq_stuck_nonstall;
+    } else {
+        intr_off = NV_RS_PMC_INTR_0_OFF;
+        en_off = NV_RS_PMC_INTR_EN_0_OFF;
+        set_off = NV_RS_PMC_INTR_EN_SET_0;
+        masked_ptr = &g->irq_masked_stall;
+        stuck_ptr = &g->irq_stuck_stall;
+    }
+
+    spin_lock_irqsave(&g->irq_lock, flags);
+    masked = *masked_ptr;
+    *masked_ptr = 0U;
+    spin_unlock_irqrestore(&g->irq_lock, flags);
+    if (!masked)
+        return IRQ_HANDLED;
+
+    still_pending = readl((const volatile char __iomem *)g->bar0 + intr_off) & masked;
+    rearm = masked & ~still_pending;
+
+    spin_lock_irqsave(&g->irq_lock, flags);
+    if (still_pending)
+        *stuck_ptr |= still_pending;
+    if (rearm && !READ_ONCE(g->removed) && !READ_ONCE(g->irq_stopping)) {
+        writel(rearm, (volatile char __iomem *)g->bar0 + set_off);
+        (void)readl((const volatile char __iomem *)g->bar0 + en_off);
+    }
+    spin_unlock_irqrestore(&g->irq_lock, flags);
     return IRQ_HANDLED;
 }
 
 void nv_rs_platform_irq_unregister(struct nv_rs_platform_gpu *g)
 {
+    unsigned long flags;
+
     if (!g)
         return;
-    if (g->bar0 && g->bar0_len >= NV_RS_PMC_INTR_EN_CLEAR_1 + 4U) {
-        writel(NV_RS_PMC_INTR_EN_CLEAR_ALL, (volatile char __iomem *)g->bar0 + NV_RS_PMC_INTR_EN_CLEAR_0);
-        writel(NV_RS_PMC_INTR_EN_CLEAR_ALL, (volatile char __iomem *)g->bar0 + NV_RS_PMC_INTR_EN_CLEAR_1);
-    }
+    spin_lock_irqsave(&g->irq_lock, flags);
+    WRITE_ONCE(g->irq_stopping, true);
+    g->irq_masked_stall = 0U;
+    g->irq_masked_nonstall = 0U;
+    spin_unlock_irqrestore(&g->irq_lock, flags);
+
+    if (g->irq_hw_owned)
+        nv_rs_platform_mask_all_irqs(g);
     if (g->irq_nonstall_registered && g->irq_nonstall > 0) {
         free_irq((unsigned int)g->irq_nonstall, g);
         g->irq_nonstall_registered = false;
@@ -888,6 +1043,10 @@ void nv_rs_platform_irq_unregister(struct nv_rs_platform_gpu *g)
     if (g->irq_stall_registered && g->irq_stall > 0) {
         free_irq((unsigned int)g->irq_stall, g);
         g->irq_stall_registered = false;
+    }
+    if (g->irq_hw_owned) {
+        nv_rs_platform_mask_all_irqs(g);
+        g->irq_hw_owned = false;
     }
 }
 
@@ -901,6 +1060,7 @@ int nv_rs_platform_irq_register(struct nv_rs_platform_gpu *g)
         return -ENODEV;
     if (g->irq_stall <= 0)
         return -ENXIO;
+    WRITE_ONCE(g->irq_stopping, false);
     if (!g->irq_stall_registered) {
         err = request_threaded_irq((unsigned int)g->irq_stall,
                                    nv_rs_platform_irq_top,
@@ -911,6 +1071,7 @@ int nv_rs_platform_irq_register(struct nv_rs_platform_gpu *g)
         if (err < 0)
             return err;
         g->irq_stall_registered = true;
+        g->irq_hw_owned = true;
     }
     if (g->irq_nonstall > 0 && !g->irq_nonstall_registered) {
         err = request_threaded_irq((unsigned int)g->irq_nonstall,
@@ -1017,22 +1178,14 @@ unsigned int nv_rs_platform_dma_bits(const struct nv_rs_platform_gpu *g)
 static void nv_rs_platform_hwmon_init(struct nv_rs_platform_gpu *g)
 {
     struct device *dev = &g->pdev->dev;
-    unsigned long rate = g->clk_gpu ? clk_get_rate(g->clk_gpu) : 0UL;
-    struct nv_rs_hwmon_sample sample;
 
     if (nv_rs_hwmon_register_dev(dev, NV_RS_PLAT_GPU_ID) != 0)
         return;
     g->hwmon_registered = true;
+    /* Static thermal/power limits remain valid across polls; live GPC clock telemetry is
+     * omitted until an on-demand platform refresh path exists (mirror samples expire in 2 s). */
     nv_rs_hwmon_set_limits(NV_RS_PLAT_GPU_ID, NV_RS_GV11B_HWMON_POWER_CAP_MW,
                            NV_RS_GV11B_HWMON_TEMP_MAX_C, NV_RS_GV11B_HWMON_TEMP_CRIT_C);
-    memset(&sample, 0, sizeof(sample));
-    sample.valid_mask = NV_RS_HWMON_VALID_POWER_CAP;
-    sample.power_cap_uw = (u64)NV_RS_GV11B_HWMON_POWER_CAP_MW * NV_RS_UW_PER_MW;
-    if (rate >= NV_RS_HZ_PER_MHZ) {
-        sample.valid_mask |= NV_RS_HWMON_VALID_GPC_CLK;
-        sample.gpc_mhz = (u32)(rate / NV_RS_HZ_PER_MHZ);
-    }
-    nv_rs_hwmon_update_sample(NV_RS_PLAT_GPU_ID, &sample);
 }
 
 static void nv_rs_platform_teardown_interfaces(struct nv_rs_platform_gpu *g)
@@ -1070,6 +1223,7 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
     kref_init(&g->refcount);
     g->pdev = pdev;
     mutex_init(&g->access);
+    spin_lock_init(&g->irq_lock);
     g->bar0_phys = res0->start;
     g->bar0_len = resource_size(res0);
     g->bar0 = devm_ioremap_resource(dev, res0);
@@ -1180,6 +1334,10 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
         goto fail_power;
     }
     g->irq_nonstall = platform_get_irq_optional(pdev, 1);
+    if (g->irq_nonstall == -EPROBE_DEFER) {
+        err = -EPROBE_DEFER;
+        goto fail_power;
+    }
 
     g->boot0 = readl((const volatile char __iomem *)g->bar0 + NV_RS_PMC_BOOT_0_OFF);
     g->boot42 = readl((const volatile char __iomem *)g->bar0 + NV_RS_PMC_BOOT_42_OFF);

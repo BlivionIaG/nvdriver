@@ -20,16 +20,21 @@
 #define NV_RS_GV11B_PCI_VENDOR       0x10deU
 #define NV_RS_GV11B_PCI_DEVICE       0x015bU
 
-#define NV_RS_PMC_INTR_0_OFF         0x100U
-#define NV_RS_PMC_INTR_1_OFF         0x104U
-#define NV_RS_PMC_INTR_EN_CLEAR_0    0x140U
-#define NV_RS_PMC_INTR_EN_CLEAR_1    0x144U
-#define NV_RS_PBUS_BAR2_BLOCK_OFF    0x1714U
-/* Bits compared when reading back the BAR2 bind; bit 31 is excluded. */
-#define NV_RS_PBUS_BAR2_BLOCK_READBACK_MASK 0x7fffffffU
-#define NV_RS_PMC_INTR_EN_CLEAR_ALL  0xffffffffU
-#define NV_RS_GV11B_INST_BLOCK_BYTES 4096U
-#define NV_RS_GV11B_FW_COUNT         10U
+#define NV_RS_PMC_INTR_0_OFF            0x100U
+#define NV_RS_PMC_INTR_1_OFF            0x104U
+#define NV_RS_PMC_INTR_EN_0_OFF         0x140U
+#define NV_RS_PMC_INTR_EN_1_OFF         0x144U
+#define NV_RS_PMC_INTR_EN_SET_0         0x160U
+#define NV_RS_PMC_INTR_EN_SET_1         0x164U
+#define NV_RS_PMC_INTR_EN_CLEAR_0       0x180U
+#define NV_RS_PMC_INTR_EN_CLEAR_1       0x184U
+#define NV_RS_PMC_INTR_EN_CLEAR_ALL     0xffffffffU
+#define NV_RS_PBUS_BIND_STATUS_OFF      0x1710U
+#define NV_RS_PBUS_BIND_STATUS_BAR2_MASK 0xcU
+#define NV_RS_PBUS_BAR2_BLOCK_OFF       0x1714U
+#define NV_RS_PBUS_BAR2_BLOCK_MODE_BIT  0x80000000U
+#define NV_RS_GV11B_INST_BLOCK_BYTES    4096U
+#define NV_RS_GV11B_FW_COUNT            10U
 
 /*
  * GV11B firmware bundle in load order; must match nv_rs_core::gpu::gv11b_fw::Gv11bFwFile.

@@ -359,8 +359,8 @@ fn submit<S: Services>(
         services.log(LOG_SUBMIT, 0x6b_4100)?;
         return Ok(TIMEOUT);
     }
-    let held = reference.acquire(services)?;
     let mut command = context::Command::new(descriptor, runlist as u8, runlists, entries)?;
+    let held = reference.acquire(services)?;
     services.write_combine_flush()?;
     let policy = inputs.gpu.policy();
     // _nv028203rm asks again; the answer above was that it is not restricted.

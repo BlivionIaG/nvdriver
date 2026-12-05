@@ -593,6 +593,49 @@ fn at_init_is_a_framebuffer_descriptor() {
 }
 
 #[test]
+fn submit_rejects_unsupported_descriptor_before_acquiring_lpwr() {
+    let mut model = Model::new();
+    model.policy = Some((0, 0, true));
+    let mut buffers = Buffers::at_init_in([0x1000, 0x2000], 0, 0);
+    buffers.entries = 1;
+    let mut owners = vec![Some(Owner {
+        buffers: Some(buffers),
+        scheduler_50: true,
+    })];
+    let inputs = Inputs {
+        records: &[],
+        pbdma_count: 0,
+        objmc: false,
+        gpu: GpuFlags::default(),
+        mc: NO_MC,
+        clock: clock_gating::Inputs {
+            gpu_22c8: None,
+            gpu_6d41: false,
+        },
+        overrides: &[],
+        config: config(None, None, 0, 0).0,
+        flags: 0,
+    };
+    let mut state = State {
+        mc: MC_STATE,
+        gpu_99f: false,
+        fifo_7f0: 0,
+        debug_80d: 0,
+        owners: &mut owners,
+        lpwr: lpwr::Reference::default(),
+    };
+    assert_eq!(
+        stop_runlist(&mut model, &inputs, &mut state, 1, 0),
+        Err(NvStatus::NOT_SUPPORTED)
+    );
+    assert!(
+        !model.events.iter().any(|event| event.starts_with("ma:")),
+        "LPWR mutex must not be acquired on rejected descriptor: {:?}",
+        model.events
+    );
+}
+
+#[test]
 #[ignore = "requires the hash-pinned original FIFO load oracle"]
 fn compare_original_fifo_load() {
     let path = std::env::var_os("NV_RS_FIFO_LOAD_ORACLE").expect("generate the oracle first");

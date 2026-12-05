@@ -229,7 +229,7 @@ static const struct device *nv_rs_mock_pm_guard_dev;
 static u32 nv_rs_mock_test_readl(const volatile void *addr, u32 raw)
 {
     if (nv_rs_mock_pm_guard_dev)
-        assert(nv_rs_mock_pm_guard_dev->pm_enabled);
+        assert(nv_rs_mock_pm_guard_dev->pm_enabled && nv_rs_mock_pm_guard_dev->pm_usage > 0);
     if (addr == (const volatile void *)nv_rs_mock_bar2_addr)
         return (raw & nv_rs_mock_bar2_read_mask) | nv_rs_mock_bar2_read_set;
     return raw;

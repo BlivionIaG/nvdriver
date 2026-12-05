@@ -650,14 +650,14 @@ int main(void) {
             nv_rs_mock_readl_hook = NULL;
             nv_rs_mock_pm_guard_dev = NULL;
             assert(!nv_rs_mock_gpu_in_use && !pdev.dev.pm_enabled);
-            assert(pdev.dev.mock_dev_refs == 1);
+            assert(pdev.dev.mock_dev_refs == 1 && nv_rs_mock_module_refs == 1 && nv_rs_mock_recs_live == 1);
             assert(pdev.dev.mock_inst_allocs == pdev.dev.mock_inst_frees + 1);
 
             bar0[NV_RS_PBUS_BIND_STATUS_OFF / 4] = 0U;
             pdev.dev.mock_pm_stay_active = false;
             nv_rs_platform_driver_unregister();
             assert(nv_rs_mock_plat_registered == 0);
-            assert(pdev.dev.mock_dev_refs == 0);
+            assert(pdev.dev.mock_dev_refs == 0 && nv_rs_mock_module_refs == 0 && nv_rs_mock_recs_live == 0);
             assert(pdev.dev.mock_inst_allocs == pdev.dev.mock_inst_frees);
             pdev.dev.pm_domain = NULL;
             tegra_gv11b_bringup = 0U;
@@ -710,6 +710,57 @@ int main(void) {
 
             nv_rs_mock_fw_fail_idx = -1;
             pdev.dev.mock_pm_stay_active = false;
+            tegra_gv11b_bringup = 0U;
+        }
+
+        /* More retained blocks than a fixed table would hold each keep their record and a module
+         * reference, so unload is refused until a confirmed stop releases them all. */
+        {
+            int dummy_genpd = 1;
+            unsigned int n;
+
+            pdev.dev.pm_domain = &dummy_genpd;
+            pdev.dev.mock_pm_stay_active = true;
+            tegra_gv11b_bringup = 2U;
+            for (n = 0; n < 10U; n++) {
+                assert(nv_rs_platform_probe(&pdev) == 0);
+                bar0[NV_RS_PBUS_BIND_STATUS_OFF / 4] = NV_RS_PBUS_BIND_STATUS_BAR2_MASK;
+                nv_rs_platform_remove(&pdev);
+                bar0[NV_RS_PBUS_BIND_STATUS_OFF / 4] = 0U;
+            }
+            assert(!nv_rs_mock_gpu_in_use && pdev.dev.mock_dev_refs == 10);
+            assert(nv_rs_mock_module_refs == 10 && nv_rs_mock_recs_live == 10);
+            assert(pdev.dev.mock_inst_allocs == pdev.dev.mock_inst_frees + 10);
+
+            pdev.dev.mock_pm_stay_active = false;
+            nv_rs_mock_fw_fail_idx = 3;
+            assert(nv_rs_platform_probe(&pdev) == -ENOENT);
+            nv_rs_mock_fw_fail_idx = -1;
+            assert(pdev.dev.mock_dev_refs == 0 && nv_rs_mock_module_refs == 0 && nv_rs_mock_recs_live == 0);
+            assert(pdev.dev.mock_inst_allocs == pdev.dev.mock_inst_frees);
+        }
+
+        /* A block first retained while the module exits cannot pin the module: the final sweep keeps
+         * it pinned with its device reference and drops only the record. Runs last: it leaks by design. */
+        {
+            int dummy_genpd = 1;
+
+            pdev.dev.pm_domain = &dummy_genpd;
+            pdev.dev.mock_pm_stay_active = true;
+            tegra_gv11b_bringup = 2U;
+            assert(nv_rs_platform_probe(&pdev) == 0);
+            bar0[NV_RS_PBUS_BIND_STATUS_OFF / 4] = NV_RS_PBUS_BIND_STATUS_BAR2_MASK;
+            nv_rs_mock_module_going = true;
+            nv_rs_platform_remove(&pdev);
+            assert(nv_rs_mock_module_refs == 0 && nv_rs_mock_recs_live == 1);
+            nv_rs_platform_driver_unregister();
+            assert(nv_rs_mock_plat_registered == 0 && nv_rs_mock_recs_live == 0);
+            assert(pdev.dev.mock_dev_refs == 1);
+            assert(pdev.dev.mock_inst_allocs == pdev.dev.mock_inst_frees + 1);
+            nv_rs_mock_module_going = false;
+            bar0[NV_RS_PBUS_BIND_STATUS_OFF / 4] = 0U;
+            pdev.dev.mock_pm_stay_active = false;
+            pdev.dev.pm_domain = NULL;
             tegra_gv11b_bringup = 0U;
         }
     }

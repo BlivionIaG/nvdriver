@@ -97,6 +97,25 @@ static inline int kref_put(struct kref *k, void (*release)(struct kref *))
     return 0;
 }
 
+struct module;
+#define THIS_MODULE ((struct module *)0)
+static int nv_rs_mock_module_refs;
+static bool nv_rs_mock_module_going;
+static inline bool try_module_get(struct module *m)
+{
+    (void)m;
+    if (nv_rs_mock_module_going)
+        return false;
+    nv_rs_mock_module_refs++;
+    return true;
+}
+static inline void module_put(struct module *m)
+{
+    (void)m;
+    if (nv_rs_mock_module_refs > 0)
+        nv_rs_mock_module_refs--;
+}
+
 struct mutex { int locked; };
 #ifndef DEFINE_MUTEX
 #define DEFINE_MUTEX(name) struct mutex name = { 0 }
@@ -594,7 +613,6 @@ static const char *nv_rs_gv11b_fw_path(unsigned int idx)
 #define NV_RS_GV11B_PMU_BL_MAX (64U * 1024U)
 #define NV_RS_PBUS_BIND_POLL_LIMIT 1000U
 #define NV_RS_GV11B_BRINGUP_MAX    2U
-#define NV_RS_MAX_RETAINED_INST    8U
 #define NV_RS_GV11B_HWMON_POWER_CAP_MW 15000U
 #define NV_RS_GV11B_HWMON_TEMP_MAX_C   95U
 #define NV_RS_GV11B_HWMON_TEMP_CRIT_C  105U
@@ -608,6 +626,15 @@ static unsigned int tegra_gv11b_bringup = 0;
 module_param(tegra_gv11b_bringup, uint, 0400);
 MODULE_PARM_DESC(tegra_gv11b_bringup,
                  "Tegra194 GV11B bring-up level (0=probe+rmapi+hwmon, 1=+fw+bar2_inst+irq, 2=+bar2_bind; default: 0)");
+
+/* Bookkeeping for a BAR2 instance block kept pinned until a GPU stop is confirmed. */
+struct nv_rs_retained_inst {
+    struct nv_rs_retained_inst *next;
+    struct device *dev;
+    void *cpu;
+    dma_addr_t dma;
+    bool module_ref;
+};
 
 struct nv_rs_platform_gpu {
     struct kref refcount;
@@ -632,6 +659,8 @@ struct nv_rs_platform_gpu {
     bool fw_loaded;
     void *inst_cpu;
     dma_addr_t inst_dma;
+    /* Allocated with the instance block so retaining it after a failed unbind cannot fail. */
+    struct nv_rs_retained_inst *inst_rec;
     u32 bar2_block_reg;
     bool bar2_hw_written;
     bool bar2_bound;
@@ -658,11 +687,26 @@ struct nv_rs_platform_gpu {
 #ifdef NV_RS_PLATFORM_HOST_FIXTURE
 static struct nv_rs_platform_gpu nv_rs_mock_gpu_slot;
 static bool nv_rs_mock_gpu_in_use;
+#define NV_RS_MOCK_REC_POOL 16U
+static struct nv_rs_retained_inst nv_rs_mock_rec_pool[NV_RS_MOCK_REC_POOL];
+static bool nv_rs_mock_rec_used[NV_RS_MOCK_REC_POOL];
+static int nv_rs_mock_recs_live;
 static void *nv_rs_mock_alloc(size_t sz)
 {
     unsigned char *p = (unsigned char *)&nv_rs_mock_gpu_slot;
     size_t i;
 
+    if (sz == sizeof(struct nv_rs_retained_inst)) {
+        for (i = 0; i < NV_RS_MOCK_REC_POOL; i++) {
+            if (!nv_rs_mock_rec_used[i]) {
+                memset(&nv_rs_mock_rec_pool[i], 0, sizeof(nv_rs_mock_rec_pool[i]));
+                nv_rs_mock_rec_used[i] = true;
+                nv_rs_mock_recs_live++;
+                return &nv_rs_mock_rec_pool[i];
+            }
+        }
+        return NULL;
+    }
     if (nv_rs_mock_gpu_in_use || sz > sizeof(nv_rs_mock_gpu_slot))
         return NULL;
     for (i = 0; i < sizeof(nv_rs_mock_gpu_slot); i++)
@@ -672,8 +716,16 @@ static void *nv_rs_mock_alloc(size_t sz)
 }
 static void nv_rs_mock_free(void *p)
 {
+    size_t i;
+
     if (p == &nv_rs_mock_gpu_slot)
         nv_rs_mock_gpu_in_use = false;
+    for (i = 0; i < NV_RS_MOCK_REC_POOL; i++) {
+        if (p == &nv_rs_mock_rec_pool[i] && nv_rs_mock_rec_used[i]) {
+            nv_rs_mock_rec_used[i] = false;
+            nv_rs_mock_recs_live--;
+        }
+    }
 }
 #endif
 
@@ -739,56 +791,53 @@ static int nv_rs_platform_unbind_bar2(struct nv_rs_platform_gpu *g)
     return err;
 }
 
-struct nv_rs_retained_inst {
-    struct device *dev;
-    void *cpu;
-    dma_addr_t dma;
-    bool in_use;
-};
 static DEFINE_MUTEX(nv_rs_retained_lock);
-static struct nv_rs_retained_inst nv_rs_retained_insts[NV_RS_MAX_RETAINED_INST];
+static struct nv_rs_retained_inst *nv_rs_retained_head;
 
-static bool nv_rs_platform_retain_inst(struct device *dev, void *cpu, dma_addr_t dma)
+/* Moves g's instance block into the retained list; g->inst_rec is always allocated with the block. */
+static void nv_rs_platform_retain_inst(struct nv_rs_platform_gpu *g)
 {
-    unsigned int i;
-    bool stored = false;
+    struct nv_rs_retained_inst *e = g->inst_rec;
 
-    if (!dev || !cpu)
-        return false;
+    e->dev = get_device(&g->pdev->dev);
+    e->cpu = g->inst_cpu;
+    e->dma = g->inst_dma;
+    /*
+     * Pin the module so unload cannot drop the record before a confirmed stop releases it. This only
+     * fails once module exit has begun; nv_rs_platform_driver_unregister() then makes the final call.
+     */
+    e->module_ref = try_module_get(THIS_MODULE);
     mutex_lock(&nv_rs_retained_lock);
-    for (i = 0; i < NV_RS_MAX_RETAINED_INST; i++) {
-        if (!nv_rs_retained_insts[i].in_use) {
-            nv_rs_retained_insts[i].dev = get_device(dev);
-            nv_rs_retained_insts[i].cpu = cpu;
-            nv_rs_retained_insts[i].dma = dma;
-            nv_rs_retained_insts[i].in_use = true;
-            stored = true;
-            break;
-        }
-    }
+    e->next = nv_rs_retained_head;
+    nv_rs_retained_head = e;
     mutex_unlock(&nv_rs_retained_lock);
-    return stored;
+    g->inst_rec = NULL;
+    g->inst_cpu = NULL;
+    g->inst_dma = 0;
+    g->bar2_block_reg = 0;
+    g->bar2_bound = false;
 }
 
 static void nv_rs_platform_reclaim_retained_for(struct device *dev, bool force_stopped)
 {
-    unsigned int i;
+    struct nv_rs_retained_inst **link;
 
     mutex_lock(&nv_rs_retained_lock);
-    for (i = 0; i < NV_RS_MAX_RETAINED_INST; i++) {
-        struct nv_rs_retained_inst *e = &nv_rs_retained_insts[i];
-        if (!e->in_use)
+    link = &nv_rs_retained_head;
+    while (*link) {
+        struct nv_rs_retained_inst *e = *link;
+
+        if ((dev && e->dev != dev) ||
+            (!force_stopped && !pm_runtime_status_suspended(e->dev))) {
+            link = &e->next;
             continue;
-        if (dev && e->dev != dev)
-            continue;
-        if (force_stopped || pm_runtime_status_suspended(e->dev)) {
-            dma_free_coherent(e->dev, NV_RS_GV11B_INST_BLOCK_BYTES, e->cpu, e->dma);
-            put_device(e->dev);
-            e->dev = NULL;
-            e->cpu = NULL;
-            e->dma = 0;
-            e->in_use = false;
         }
+        *link = e->next;
+        dma_free_coherent(e->dev, NV_RS_GV11B_INST_BLOCK_BYTES, e->cpu, e->dma);
+        put_device(e->dev);
+        if (e->module_ref)
+            module_put(THIS_MODULE);
+        kfree(e);
     }
     mutex_unlock(&nv_rs_retained_lock);
 }
@@ -935,17 +984,9 @@ void nv_rs_platform_free_inst_block(struct nv_rs_platform_gpu *g)
                      "nvidia_rs: keeping GV11B BAR2 instance block pinned after unbind failure\n");
             return;
         }
-        if (nv_rs_platform_retain_inst(&g->pdev->dev, g->inst_cpu, g->inst_dma)) {
-            dev_warn(&g->pdev->dev,
-                     "nvidia_rs: retained GV11B BAR2 instance block until GPU suspend/reset stops DMA\n");
-            g->inst_cpu = NULL;
-            g->inst_dma = 0;
-            g->bar2_block_reg = 0;
-            g->bar2_bound = false;
-            return;
-        }
+        nv_rs_platform_retain_inst(g);
         dev_warn(&g->pdev->dev,
-                 "nvidia_rs: retained-DMA table full; keeping GV11B BAR2 instance block pinned\n");
+                 "nvidia_rs: retained GV11B BAR2 instance block until GPU suspend/reset stops DMA\n");
         return;
     }
     if (g->inst_cpu) {
@@ -953,6 +994,8 @@ void nv_rs_platform_free_inst_block(struct nv_rs_platform_gpu *g)
                           g->inst_cpu, g->inst_dma);
         g->inst_cpu = NULL;
     }
+    kfree(g->inst_rec);
+    g->inst_rec = NULL;
     g->inst_dma = 0;
     g->bar2_block_reg = 0;
     g->bar2_bound = false;
@@ -971,6 +1014,11 @@ int nv_rs_platform_alloc_inst_block(struct nv_rs_platform_gpu *g, u64 *dma_out, 
         dma_addr_t dma = 0;
         u32 reg = 0;
 
+        if (!g->inst_rec) {
+            g->inst_rec = kzalloc(sizeof(*g->inst_rec), GFP_KERNEL);
+            if (!g->inst_rec)
+                return -ENOMEM;
+        }
         cpu = dma_alloc_coherent(&g->pdev->dev, NV_RS_GV11B_INST_BLOCK_BYTES,
                                  &dma, GFP_KERNEL);
         if (!cpu)
@@ -1596,9 +1644,23 @@ int nv_rs_platform_driver_register(void)
 
 void nv_rs_platform_driver_unregister(void)
 {
+    struct nv_rs_retained_inst *e;
+
     if (platform_driver_registered) {
         platform_driver_unregister(&nv_rs_platform_driver);
         platform_driver_registered = false;
     }
     nv_rs_platform_reclaim_retained_for(NULL, false);
+    /*
+     * Module exit cannot be refused, and blocks retained earlier hold a module reference, so what is
+     * left was retained by this unregister with no confirmed stop: keep each block pinned with its
+     * device reference so DMA can never target freed memory, and drop only the bookkeeping.
+     */
+    mutex_lock(&nv_rs_retained_lock);
+    while ((e = nv_rs_retained_head) != NULL) {
+        nv_rs_retained_head = e->next;
+        dev_warn(e->dev, "nvidia_rs: leaving GV11B BAR2 instance block pinned at unload (DMA stop unconfirmed)\n");
+        kfree(e);
+    }
+    mutex_unlock(&nv_rs_retained_lock);
 }

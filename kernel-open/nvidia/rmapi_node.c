@@ -3603,6 +3603,8 @@ static int nv_rs_rmapi_gpu_open_file(struct inode *inode, struct file *file)
     return nonseekable_open(inode, file);
 }
 
+static void nv_rs_rmapi_plat_io_release_file(struct file *file);
+
 static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
@@ -3630,6 +3632,7 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
             nv_rs_rmapi_alloc_put(removed.alloc_ptr);
     }
     mutex_unlock(&nv_rs_rmapi_lock);
+    nv_rs_rmapi_plat_io_release_file(file);
     if (context->control)
         fput(context->control);
     if (context->userd_control)

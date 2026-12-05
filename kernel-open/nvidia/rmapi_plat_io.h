@@ -123,6 +123,45 @@ static int nv_rs_rmapi_plat_io_mmap_setup(struct file *file, struct vm_area_stru
     return 0;
 }
 
+#ifdef __KERNEL__
+static inline struct file *nv_rs_plat_io_try_get_file(struct file *file)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+    return file_ref_get(&file->f_ref) ? file : NULL;
+#else
+    return atomic_long_inc_not_zero(&file->f_count) ? file : NULL;
+#endif
+}
+#endif
+
+/*
+ * Unlink and free any platform IO VMA records still referencing @file when it is
+ * released. On kernels predating the upstream mmap_region() rework, a post-->mmap
+ * failure can free the VMA without calling vm_ops->close; by the time ->release runs
+ * (f_count == 0), no live VMAs remain and any concurrent revoker skips the dying file
+ * via nv_rs_plat_io_try_get_file().
+ */
+static void nv_rs_rmapi_plat_io_release_file(struct file *file)
+{
+    struct nv_rs_plat_io_vma *map, *tmp;
+    LIST_HEAD(orphans);
+
+    if (!file)
+        return;
+    mutex_lock(&nv_rs_rmapi_plat_io_lock);
+    list_for_each_entry_safe(map, tmp, &nv_rs_rmapi_plat_io_vmas, link) {
+        if (map->file == file) {
+            list_del_init(&map->link);
+            list_add_tail(&map->link, &orphans);
+        }
+    }
+    mutex_unlock(&nv_rs_rmapi_plat_io_lock);
+    list_for_each_entry_safe(map, tmp, &orphans, link) {
+        list_del_init(&map->link);
+        kfree(map);
+    }
+}
+
 static void nv_rs_rmapi_revoke_gpu_plat_io(int minor, unsigned int generation)
 {
     for (;;) {
@@ -134,7 +173,9 @@ static void nv_rs_rmapi_revoke_gpu_plat_io(int minor, unsigned int generation)
         list_for_each_entry(map, &nv_rs_rmapi_plat_io_vmas, link) {
             if (!map->revoked && map->gpu == minor && map->generation == generation) {
                 map->revoked = true;
-                file = get_file(map->file);
+                file = nv_rs_plat_io_try_get_file(map->file);
+                if (!file)
+                    continue;
                 start = (loff_t)map->pgoff << PAGE_SHIFT;
                 len = (loff_t)map->io_bytes;
                 target = map;

@@ -40,10 +40,21 @@ static inline int list_empty(const struct list_head *head) { return head->next =
     for (pos = container_of((head)->next, __typeof__(*pos), member); \
          &pos->member != (head); \
          pos = container_of(pos->member.next, __typeof__(*pos), member))
+#define list_for_each_entry_safe(pos, n, head, member) \
+    for (pos = container_of((head)->next, __typeof__(*pos), member), \
+         n = container_of(pos->member.next, __typeof__(*pos), member); \
+         &pos->member != (head); \
+         pos = n, n = container_of(n->member.next, __typeof__(*pos), member))
 
 struct address_space { int dummy; };
 struct file { struct address_space *f_mapping; int refs; };
-static inline struct file *get_file(struct file *f) { f->refs++; return f; }
+static inline struct file *nv_rs_plat_io_try_get_file(struct file *f)
+{
+    if (f->refs <= 0)
+        return NULL;
+    f->refs++;
+    return f;
+}
 static inline void fput(struct file *f) { f->refs--; }
 
 struct vm_area_struct;
@@ -181,6 +192,21 @@ static void test_platform_io_vma_revocation(void)
     /* Close remaining VMAs and confirm complete list & allocation cleanup. */
     vma1_copy.vm_ops->close(&vma1_copy);
     vma2.vm_ops->close(&vma2);
+    assert(list_empty(&nv_rs_rmapi_plat_io_vmas));
+    assert(nv_rs_mock_vma_allocs == 0);
+
+    /* Simulate a pre-rework mmap failure freeing the VMA without vm_ops->close:
+     * revoke skips the dying file (refs == 0) safely, and ->release cleans up. */
+    struct file f_orphan = { .f_mapping = &mapping, .refs = 1 };
+    struct vm_area_struct vma_orphan = { .vm_start = 0x40000, .vm_end = 0x41000 };
+    assert(nv_rs_rmapi_plat_io_mmap_setup(&f_orphan, &vma_orphan, 0, 8, 0x17008000ULL, 0x1000) == 0);
+    assert(nv_rs_mock_vma_allocs == 1);
+    f_orphan.refs = 0;
+    int zaps_before = nv_rs_mock_zap_count;
+    nv_rs_rmapi_revoke_gpu_plat_io(0, 8);
+    assert(f_orphan.refs == 0);
+    assert(nv_rs_mock_zap_count == zaps_before);
+    nv_rs_rmapi_plat_io_release_file(&f_orphan);
     assert(list_empty(&nv_rs_rmapi_plat_io_vmas));
     assert(nv_rs_mock_vma_allocs == 0);
 }

@@ -137,15 +137,8 @@ fn debug_buffer(phys: u64, aperture: u32) -> u32 {
     (phys >> 8) as u32 | aperture
 }
 
-/// `0x100c80` atomic bits: RMW mode, plus `sys_ncoh` atomics for NCOH sysmem.
-fn mmu_ctrl_atomic(aperture: Aperture) -> u32 {
-    match aperture {
-        Aperture::SystemNoncoherent => FB_MMU_CTRL_ATOMIC_MODE_RMW | FB_MMU_CTRL_SYS_NCOH_ATOMIC,
-        _ => FB_MMU_CTRL_ATOMIC_MODE_RMW,
-    }
-}
-
-/// Programs the sysmem flush page, MMU debug buffers and atomic RMW mode.
+/// Programs the sysmem flush page, MMU debug buffers and atomic RMW mode
+/// (keeping `SYS_NCOH` atomic capability in L2 mode for both system apertures).
 /// Every input is validated before the first register write.
 pub fn fb_init_sysmem<R: RegisterIo>(io: &mut R, cfg: &Gv11bFbSysmem) -> Result<(), Error> {
     let aperture = sys_aperture(cfg.aperture)?;
@@ -160,7 +153,7 @@ pub fn fb_init_sysmem<R: RegisterIo>(io: &mut R, cfg: &Gv11bFbSysmem) -> Result<
         io,
         FB_MMU_CTRL,
         FB_MMU_CTRL_ATOMIC_MODE_MASK | FB_MMU_CTRL_SYS_NCOH_ATOMIC,
-        mmu_ctrl_atomic(cfg.aperture),
+        FB_MMU_CTRL_ATOMIC_MODE_RMW,
     )?;
     set_bits(
         io,
@@ -363,7 +356,7 @@ mod tests {
     #[test]
     fn gv11b_fb_init_noncoherent_without_privsec() {
         let mut io = Mock::new()
-            .with(FB_MMU_CTRL, 0x0100_1800)
+            .with(FB_MMU_CTRL, 0x0900_1800)
             .with(FB_HSHUB_NUM_ACTIVE_LTCS, 0x0000_0002);
         fb_init_sysmem(&mut io, &sysmem(Aperture::SystemNoncoherent, false)).unwrap();
         assert_eq!(
@@ -373,7 +366,7 @@ mod tests {
                 Some(Op::W(0x10_0cc8, 0x1234_5673)),
                 Some(Op::W(0x10_0ccc, 0xabcd_ef03)),
                 Some(Op::R(0x10_0c80)),
-                Some(Op::W(0x10_0c80, 0x0a00_1800)),
+                Some(Op::W(0x10_0c80, 0x0200_1800)),
                 Some(Op::R(0x1f_bc20)),
                 Some(Op::W(0x1f_bc20, 0x0200_0002)),
                 Some(Op::W(0x10_0ce4, u32::MAX)),

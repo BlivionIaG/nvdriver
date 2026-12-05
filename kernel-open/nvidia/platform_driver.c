@@ -67,6 +67,7 @@ typedef uint64_t resource_size_t;
 #define dev_warn(dev, fmt, ...) ((void)(dev))
 #define dev_err(dev, fmt, ...) ((void)(dev))
 #define pr_info(fmt, ...) ((void)0)
+#define pr_err(fmt, ...) ((void)0)
 #define LINUX_VERSION_CODE 0x070306
 #define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
 typedef uint8_t u8;
@@ -97,6 +98,9 @@ static inline int kref_put(struct kref *k, void (*release)(struct kref *))
 }
 
 struct mutex { int locked; };
+#ifndef DEFINE_MUTEX
+#define DEFINE_MUTEX(name) struct mutex name = { 0 }
+#endif
 static inline void mutex_init(struct mutex *m) { m->locked = 0; }
 static inline void mutex_lock(struct mutex *m) { m->locked = 1; }
 static inline void mutex_unlock(struct mutex *m) { m->locked = 0; }
@@ -122,6 +126,8 @@ struct device {
     u64 dma_mask;
     bool pm_enabled;
     int pm_usage;
+    bool mock_pm_stay_active;
+    int mock_dev_refs;
     void *pm_domain;
     void *mock_inst_cpu;
     dma_addr_t mock_inst_dma;
@@ -130,6 +136,17 @@ struct device {
     bool mock_free_saw_bar2_unbound;
     bool mock_free_saw_pm_off;
 };
+static inline struct device *get_device(struct device *dev)
+{
+    if (dev)
+        dev->mock_dev_refs++;
+    return dev;
+}
+static inline void put_device(struct device *dev)
+{
+    if (dev && dev->mock_dev_refs > 0)
+        dev->mock_dev_refs--;
+}
 static void nv_rs_mock_record_dma_free(struct device *dev);
 struct firmware {
     size_t size;
@@ -394,6 +411,10 @@ static inline void pm_runtime_enable(struct device *dev) { dev->pm_enabled = tru
 static inline void pm_runtime_disable(struct device *dev) { dev->pm_enabled = false; }
 static inline int pm_runtime_resume_and_get(struct device *dev) { dev->pm_usage++; return 0; }
 static inline void pm_runtime_put_sync(struct device *dev) { if (dev->pm_usage > 0) dev->pm_usage--; }
+static inline bool pm_runtime_status_suspended(struct device *dev)
+{
+    return dev && dev->pm_usage == 0 && !dev->mock_pm_stay_active;
+}
 static inline int platform_get_irq(struct platform_device *pdev, unsigned int num)
 {
     if ((int)num >= pdev->num_irqs) return -ENXIO;
@@ -522,6 +543,7 @@ static void nv_rs_hwmon_set_limits(u32 gpu_id, u32 cap_mw, u32 tmax, u32 tcrit)
 #include <linux/atomic.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/interrupt.h>
@@ -571,6 +593,8 @@ static const char *nv_rs_gv11b_fw_path(unsigned int idx)
 #define NV_RS_GV11B_SIG_BYTES  108U
 #define NV_RS_GV11B_PMU_BL_MAX (64U * 1024U)
 #define NV_RS_PBUS_BIND_POLL_LIMIT 1000U
+#define NV_RS_GV11B_BRINGUP_MAX    2U
+#define NV_RS_MAX_RETAINED_INST    8U
 #define NV_RS_GV11B_HWMON_POWER_CAP_MW 15000U
 #define NV_RS_GV11B_HWMON_TEMP_MAX_C   95U
 #define NV_RS_GV11B_HWMON_TEMP_CRIT_C  105U
@@ -711,6 +735,60 @@ static int nv_rs_platform_unbind_bar2(struct nv_rs_platform_gpu *g)
     return err;
 }
 
+struct nv_rs_retained_inst {
+    struct device *dev;
+    void *cpu;
+    dma_addr_t dma;
+    bool in_use;
+};
+static DEFINE_MUTEX(nv_rs_retained_lock);
+static struct nv_rs_retained_inst nv_rs_retained_insts[NV_RS_MAX_RETAINED_INST];
+
+static bool nv_rs_platform_retain_inst(struct device *dev, void *cpu, dma_addr_t dma)
+{
+    unsigned int i;
+    bool stored = false;
+
+    if (!dev || !cpu)
+        return false;
+    mutex_lock(&nv_rs_retained_lock);
+    for (i = 0; i < NV_RS_MAX_RETAINED_INST; i++) {
+        if (!nv_rs_retained_insts[i].in_use) {
+            nv_rs_retained_insts[i].dev = get_device(dev);
+            nv_rs_retained_insts[i].cpu = cpu;
+            nv_rs_retained_insts[i].dma = dma;
+            nv_rs_retained_insts[i].in_use = true;
+            stored = true;
+            break;
+        }
+    }
+    mutex_unlock(&nv_rs_retained_lock);
+    return stored;
+}
+
+static void nv_rs_platform_reclaim_retained_for(struct device *dev, bool force_stopped)
+{
+    unsigned int i;
+
+    mutex_lock(&nv_rs_retained_lock);
+    for (i = 0; i < NV_RS_MAX_RETAINED_INST; i++) {
+        struct nv_rs_retained_inst *e = &nv_rs_retained_insts[i];
+        if (!e->in_use)
+            continue;
+        if (dev && e->dev != dev)
+            continue;
+        if (force_stopped || pm_runtime_status_suspended(e->dev)) {
+            dma_free_coherent(e->dev, NV_RS_GV11B_INST_BLOCK_BYTES, e->cpu, e->dma);
+            put_device(e->dev);
+            e->dev = NULL;
+            e->cpu = NULL;
+            e->dma = 0;
+            e->in_use = false;
+        }
+    }
+    mutex_unlock(&nv_rs_retained_lock);
+}
+
 static void nv_rs_platform_quiesce(struct nv_rs_platform_gpu *g)
 {
     struct device *dev;
@@ -724,7 +802,8 @@ static void nv_rs_platform_quiesce(struct nv_rs_platform_gpu *g)
     nv_rs_platform_release_gv11b_fw(g);
 
     if (g->reset_deasserted && g->rst_gpu) {
-        reset_control_assert(g->rst_gpu);
+        if (reset_control_assert(g->rst_gpu) == 0)
+            g->bar2_hw_written = false;
         g->reset_deasserted = false;
     }
     if (g->clk_fuse_on) {
@@ -741,6 +820,10 @@ static void nv_rs_platform_quiesce(struct nv_rs_platform_gpu *g)
     }
     if (g->pm_active) {
         pm_runtime_put_sync(dev);
+        if (pm_runtime_status_suspended(dev))
+            g->bar2_hw_written = false;
+        if (!g->bar2_hw_written)
+            nv_rs_platform_reclaim_retained_for(dev, true);
         pm_runtime_disable(dev);
         g->pm_active = false;
     }
@@ -829,13 +912,26 @@ void nv_rs_platform_free_inst_block(struct nv_rs_platform_gpu *g)
 {
     if (!g || !g->pdev)
         return;
-    if ((g->bar2_bound || g->bar2_hw_written) && nv_rs_platform_unbind_bar2(g) < 0) {
+    /* Only unbind via MMIO while runtime PM is still active; quiesce() must not touch MMIO after power-down. */
+    if ((g->bar2_bound || g->bar2_hw_written) && g->pm_active)
+        (void)nv_rs_platform_unbind_bar2(g);
+    if (g->bar2_hw_written) {
+        if (g->pm_active || !g->inst_cpu) {
+            dev_warn(&g->pdev->dev,
+                     "nvidia_rs: keeping GV11B BAR2 instance block pinned after unbind failure\n");
+            return;
+        }
+        if (nv_rs_platform_retain_inst(&g->pdev->dev, g->inst_cpu, g->inst_dma)) {
+            dev_warn(&g->pdev->dev,
+                     "nvidia_rs: retained GV11B BAR2 instance block until GPU suspend/reset stops DMA\n");
+            g->inst_cpu = NULL;
+            g->inst_dma = 0;
+            g->bar2_block_reg = 0;
+            g->bar2_bound = false;
+            return;
+        }
         dev_warn(&g->pdev->dev,
-                 "nvidia_rs: keeping GV11B BAR2 instance block pinned after unbind failure\n");
-        g->inst_cpu = NULL;
-        g->inst_dma = 0;
-        g->bar2_block_reg = 0;
-        g->bar2_bound = false;
+                 "nvidia_rs: retained-DMA table full; keeping GV11B BAR2 instance block pinned\n");
         return;
     }
     if (g->inst_cpu) {
@@ -845,7 +941,6 @@ void nv_rs_platform_free_inst_block(struct nv_rs_platform_gpu *g)
     }
     g->inst_dma = 0;
     g->bar2_block_reg = 0;
-    g->bar2_hw_written = false;
     g->bar2_bound = false;
 }
 
@@ -942,7 +1037,7 @@ static void nv_rs_platform_mask_all_irqs(struct nv_rs_platform_gpu *g)
 static irqreturn_t nv_rs_platform_irq_top(int irq, void *cookie)
 {
     struct nv_rs_platform_gpu *g = (struct nv_rs_platform_gpu *)cookie;
-    u32 intr_off, en_off, clear_off, pending;
+    u32 intr_off, en_off, clear_off, enabled, pending;
     u32 *masked_ptr;
     unsigned long flags;
 
@@ -961,7 +1056,8 @@ static irqreturn_t nv_rs_platform_irq_top(int irq, void *cookie)
         clear_off = NV_RS_PMC_INTR_EN_CLEAR_0;
         masked_ptr = &g->irq_masked_stall;
     }
-    pending = readl((const volatile char __iomem *)g->bar0 + intr_off);
+    enabled = readl((const volatile char __iomem *)g->bar0 + en_off);
+    pending = readl((const volatile char __iomem *)g->bar0 + intr_off) & enabled;
     if (!pending)
         return IRQ_NONE;
     writel(pending, (volatile char __iomem *)g->bar0 + clear_off);
@@ -1211,6 +1307,11 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
 
     if (!tegra_gv11b)
         return -ENODEV;
+    if (tegra_gv11b_bringup > NV_RS_GV11B_BRINGUP_MAX) {
+        dev_err(dev, "nvidia_rs: invalid tegra_gv11b_bringup=%u (max %u)\n",
+                tegra_gv11b_bringup, NV_RS_GV11B_BRINGUP_MAX);
+        return -EINVAL;
+    }
 
     res0 = platform_get_resource(pdev, IORESOURCE_MEM, 0);
     if (!res0 || resource_size(res0) < NV_RS_PLAT_MIN_BAR0)
@@ -1334,7 +1435,7 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
         goto fail_power;
     }
     g->irq_nonstall = platform_get_irq_optional(pdev, 1);
-    if (g->irq_nonstall == -EPROBE_DEFER) {
+    if (g->irq_nonstall == -EPROBE_DEFER && tegra_gv11b_bringup >= 1U) {
         err = -EPROBE_DEFER;
         goto fail_power;
     }
@@ -1462,6 +1563,11 @@ int nv_rs_platform_driver_register(void)
 
     if (!tegra_gv11b)
         return 0;
+    if (tegra_gv11b_bringup > NV_RS_GV11B_BRINGUP_MAX) {
+        pr_err("nvidia_rs: invalid tegra_gv11b_bringup=%u (max %u)\n",
+               tegra_gv11b_bringup, NV_RS_GV11B_BRINGUP_MAX);
+        return -EINVAL;
+    }
 
     err = platform_driver_register(&nv_rs_platform_driver);
     if (!err)
@@ -1471,9 +1577,9 @@ int nv_rs_platform_driver_register(void)
 
 void nv_rs_platform_driver_unregister(void)
 {
-    if (!platform_driver_registered)
-        return;
-
-    platform_driver_unregister(&nv_rs_platform_driver);
-    platform_driver_registered = false;
+    if (platform_driver_registered) {
+        platform_driver_unregister(&nv_rs_platform_driver);
+        platform_driver_registered = false;
+    }
+    nv_rs_platform_reclaim_retained_for(NULL, false);
 }

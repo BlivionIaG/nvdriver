@@ -224,8 +224,11 @@ static void test_platform_io_vma_revocation(void)
 
 static const u32 *nv_rs_mock_bar2_addr;
 static u32 nv_rs_mock_bar2_read_mask = 0xffffffffU;
+static const struct device *nv_rs_mock_pm_guard_dev;
 static u32 nv_rs_mock_test_readl(const volatile void *addr, u32 raw)
 {
+    if (nv_rs_mock_pm_guard_dev)
+        assert(nv_rs_mock_pm_guard_dev->pm_enabled);
     if (addr == (const volatile void *)nv_rs_mock_bar2_addr)
         return raw & nv_rs_mock_bar2_read_mask;
     return raw;
@@ -270,8 +273,14 @@ int main(void) {
     assert(nv_rs_mock_plat_registered == 0);
     assert(nv_rs_platform_probe(&pdev) == -ENODEV);
 
-    /* Enable tegra_gv11b=1 and probe GV11B. */
+    /* Enable tegra_gv11b=1; reject out-of-range bringup levels (> 2) before binding. */
     tegra_gv11b = true;
+    tegra_gv11b_bringup = 3U;
+    assert(nv_rs_platform_driver_register() == -EINVAL);
+    assert(nv_rs_mock_plat_registered == 0);
+    assert(nv_rs_platform_probe(&pdev) == -EINVAL);
+    tegra_gv11b_bringup = 0U;
+
     assert(nv_rs_platform_driver_register() == 0);
     assert(nv_rs_mock_plat_registered == 1);
     assert(nv_rs_platform_probe(&pdev) == 0);
@@ -331,9 +340,17 @@ int main(void) {
     nv_rs_mock_rmapi_add_fail = 0;
     assert(!nv_rs_mock_gpu_in_use);
 
-    /* Deferred optional nonstall IRQ must propagate -EPROBE_DEFER with full rollback. */
+    /* Deferred optional nonstall IRQ does not block level-0 discovery, but defers bringup >= 1. */
     pdev.irqs[1] = -EPROBE_DEFER;
+    tegra_gv11b_bringup = 0U;
+    assert(nv_rs_platform_probe(&pdev) == 0);
+    assert(nv_rs_mock_rmapi_registered == 1);
+    nv_rs_platform_remove(&pdev);
+    assert(!nv_rs_mock_gpu_in_use);
+
+    tegra_gv11b_bringup = 1U;
     assert(nv_rs_platform_probe(&pdev) == -EPROBE_DEFER);
+    tegra_gv11b_bringup = 0U;
     pdev.irqs[1] = 71;
     assert(!nv_rs_mock_gpu_in_use);
     assert(c_gpu.enabled == 0 && c_pwr.enabled == 0 && c_fuse.enabled == 0);
@@ -473,14 +490,23 @@ int main(void) {
         assert(bar2_reg == (0xc0000000U | (2U << 28) | (u32)(inst_dma >> 12)));
         assert(inst_page[0] == 0 && inst_page[4095] == 0);
 
-        /* Platform IRQs mask EN_CLEAR (0x180/0x184) in top-half; bottom-half re-arms cleared
-         * sources via EN_SET (0x160/0x164) and quarantines still-pending sources. */
+        /* Platform IRQs filter raw status against EN_{0,1}, mask EN_CLEAR (0x180/0x184) in
+         * top-half, re-arm cleared sources via EN_SET (0x160/0x164), and quarantine stuck ones. */
         assert(nv_rs_platform_irq_register(g) == 0);
         assert(nv_rs_mock_irqs[0].active && nv_rs_mock_irqs[1].active);
+        bar0[NV_RS_PMC_INTR_EN_0_OFF / 4] = 0x00000101U;
+        bar0[NV_RS_PMC_INTR_EN_1_OFF / 4] = 0x00000020U;
         bar0[NV_RS_PMC_INTR_EN_CLEAR_0 / 4] = 0;
         bar0[NV_RS_PMC_INTR_EN_CLEAR_1 / 4] = 0;
         bar0[NV_RS_PMC_INTR_EN_SET_0 / 4] = 0;
         bar0[NV_RS_PMC_INTR_EN_SET_1 / 4] = 0;
+
+        /* Disabled status bit on shared IRQ line must return IRQ_NONE without EN_CLEAR/EN_SET. */
+        bar0[NV_RS_PMC_INTR_0_OFF / 4] = 0x80000000U;
+        assert(nv_rs_mock_irqs[0].top(nv_rs_mock_irqs[0].irq, nv_rs_mock_irqs[0].dev_id) == IRQ_NONE);
+        assert(bar0[NV_RS_PMC_INTR_EN_CLEAR_0 / 4] == 0U && bar0[NV_RS_PMC_INTR_EN_SET_0 / 4] == 0U);
+        assert(nv_rs_platform_irq_count(g) == 0UL);
+
         bar0[NV_RS_PMC_INTR_0_OFF / 4] = 0x00000101U;
         assert(nv_rs_mock_irqs[0].top(nv_rs_mock_irqs[0].irq, nv_rs_mock_irqs[0].dev_id) == IRQ_WAKE_THREAD);
         assert(bar0[NV_RS_PMC_INTR_EN_CLEAR_0 / 4] == 0x00000101U);
@@ -496,10 +522,16 @@ int main(void) {
         assert(g->irq_stuck_nonstall == 0x00000020U);
         assert(nv_rs_platform_irq_count(g) == 2UL);
 
-        /* BAR2 bind rejects pending BIND_STATUS timeout and missing virtual-mode bit (bit 31). */
+        /* BAR2 bind rejects pending BIND_STATUS timeout and preserves DMA record when free cannot unbind. */
         bar0[NV_RS_PBUS_BIND_STATUS_OFF / 4] = NV_RS_PBUS_BIND_STATUS_BAR2_MASK;
         assert(nv_rs_platform_bind_bar2(g) == -ETIMEDOUT);
         assert(!g->bar2_bound && g->bar2_hw_written);
+        {
+            int frees_before = pdev.dev.mock_inst_frees;
+            nv_rs_platform_free_inst_block(g);
+            assert(pdev.dev.mock_inst_frees == frees_before);
+            assert(g->inst_cpu == inst_page && g->inst_dma == inst_dma);
+        }
         bar0[NV_RS_PBUS_BIND_STATUS_OFF / 4] = 0U;
 
         nv_rs_mock_bar2_addr = &bar0[NV_RS_PBUS_BAR2_BLOCK_OFF / 4];
@@ -575,6 +607,35 @@ int main(void) {
         tegra_gv11b_bringup = 0U;
         assert(!nv_rs_mock_gpu_in_use && nv_rs_mock_hwmon_registered == 0 && nv_rs_mock_rmapi_registered == 0);
         assert(c_gpu.enabled == 0 && rst.deasserted == 0 && !pdev.dev.pm_enabled);
+
+        /* Persistent BAR2 unbind failure + unconfirmed power-off: no MMIO after pm_runtime_disable,
+         * and coherent DMA record is retained cleanly until suspend confirms DMA stop. */
+        {
+            int dummy_genpd = 1;
+            pdev.dev.pm_domain = &dummy_genpd;
+            pdev.dev.mock_pm_stay_active = true;
+            tegra_gv11b_bringup = 2U;
+            assert(nv_rs_platform_probe(&pdev) == 0);
+            bar0[NV_RS_PBUS_BIND_STATUS_OFF / 4] = NV_RS_PBUS_BIND_STATUS_BAR2_MASK;
+            nv_rs_mock_pm_guard_dev = &pdev.dev;
+            nv_rs_mock_readl_hook = nv_rs_mock_test_readl;
+            nv_rs_platform_remove(&pdev);
+            nv_rs_mock_readl_hook = NULL;
+            nv_rs_mock_pm_guard_dev = NULL;
+            assert(!nv_rs_mock_gpu_in_use && !pdev.dev.pm_enabled);
+            assert(pdev.dev.mock_dev_refs == 1);
+            assert(pdev.dev.mock_inst_allocs == pdev.dev.mock_inst_frees + 1);
+
+            bar0[NV_RS_PBUS_BIND_STATUS_OFF / 4] = 0U;
+            pdev.dev.mock_pm_stay_active = false;
+            nv_rs_platform_driver_unregister();
+            assert(nv_rs_mock_plat_registered == 0);
+            assert(pdev.dev.mock_dev_refs == 0);
+            assert(pdev.dev.mock_inst_allocs == pdev.dev.mock_inst_frees);
+            pdev.dev.pm_domain = NULL;
+            tegra_gv11b_bringup = 0U;
+            assert(nv_rs_platform_driver_register() == 0);
+        }
     }
 
     nv_rs_platform_driver_unregister();

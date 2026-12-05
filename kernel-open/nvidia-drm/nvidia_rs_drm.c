@@ -1561,7 +1561,8 @@ static int nv_rs_ioctl_gem_export_dmabuf_memory(struct drm_device *dev,
 		break;
 	}
 
-	ret = nv_rs_drm_validate_gem_export_dmabuf(modeset ? 1 : 0, p->__pad, obj_type,
+	ret = nv_rs_drm_validate_gem_export_dmabuf(nv_rs_drm_render_enabled(nv_dev) ? 1 : 0,
+						   p->__pad, obj_type,
 						   p->nvkms_params_ptr, p->nvkms_params_size);
 	if (ret)
 		goto out;

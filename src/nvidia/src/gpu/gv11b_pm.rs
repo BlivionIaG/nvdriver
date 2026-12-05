@@ -56,12 +56,16 @@ const fn next_run_index(from: usize) -> Option<usize> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
     Bringup(BringupError),
-    Fb(gv11b_fb::Error),
+    /// `gv11b_fb` / MMU hub fault. `Io` and `Timeout` leave FB/MMU in-flight
+    /// DMA ambiguous unless the caller has confirmed engine/MMU quiescence.
+    Fb {
+        err: gv11b_fb::Error,
+        quiesced: bool,
+    },
     Acr(gv11b_acr::Error),
     /// `gv11b_acr::read_wpr_info` exhausted its 16 index-echo polls; kept
     /// distinct from `Acr(Error::InvalidWpr)` so transient WPR read-poll
-    /// exhaustion can replay (splitting `gv11b_acr::Error` itself waits for
-    /// `#591` to merge to avoid a cross-PR conflict).
+    /// exhaustion can replay without modifying `gv11b_acr::Error`.
     WprReadTimeout,
     /// `gv11b_gr` returns raw `NvStatus` (PRI error, timeout, mailbox fail)
     /// without stopping FECS/GPCCS; the caller must confirm quiescence before
@@ -70,6 +74,9 @@ pub enum Fault {
         status: NvStatus,
         quiesced: bool,
     },
+    /// Partition power-off failed or aborted after hardware state may have
+    /// changed; DMA stays pinned until a platform reset completes.
+    PowerOffFailed,
 }
 
 /// How a fault is recovered from.
@@ -88,18 +95,25 @@ pub enum Recovery {
 pub const fn classify(fault: Fault) -> Recovery {
     match fault {
         Fault::Bringup(_) => Recovery::Fatal,
-        Fault::Fb(err) => classify_fb(err),
+        Fault::Fb { err, quiesced } => classify_fb(err, quiesced),
         Fault::Acr(err) => classify_acr(err),
         Fault::WprReadTimeout | Fault::Gr { quiesced: true, .. } => Recovery::Replay,
         Fault::Gr {
             quiesced: false, ..
-        } => Recovery::PinUntilPlatformReset,
+        }
+        | Fault::PowerOffFailed => Recovery::PinUntilPlatformReset,
     }
 }
 
-const fn classify_fb(err: gv11b_fb::Error) -> Recovery {
+const fn classify_fb(err: gv11b_fb::Error, quiesced: bool) -> Recovery {
     match err {
-        gv11b_fb::Error::Io(_) | gv11b_fb::Error::Timeout => Recovery::Replay,
+        gv11b_fb::Error::Io(_) | gv11b_fb::Error::Timeout => {
+            if quiesced {
+                Recovery::Replay
+            } else {
+                Recovery::PinUntilPlatformReset
+            }
+        }
         gv11b_fb::Error::AddressRange
         | gv11b_fb::Error::Alignment
         | gv11b_fb::Error::VideoAperture => Recovery::Fatal,
@@ -137,13 +151,23 @@ pub enum PmState {
     Active,
     /// Idle and drained; may be railgated or reactivated.
     Idle,
-    /// Waiting for platform executor to complete `PmAction::PowerOff`.
-    PoweringOff,
-    /// Waiting for platform executor to complete `PmAction::PowerCycle`.
-    PowerCycling(Fault),
+    /// Waiting for platform executor to complete `PmAction::PowerOff(op_id)`.
+    PoweringOff {
+        op_id: u32,
+        pending_pin: Option<Fault>,
+    },
+    /// Waiting for platform executor to complete `PmAction::PowerCycle(op_id)`.
+    PowerCycling {
+        op_id: u32,
+        fault: Fault,
+        pending_pin: Option<Fault>,
+    },
     /// Unquiesced engine or PMU DMA; only `PlatformResetDone` leaves this state.
     Pinned(Fault),
-    /// Unrecoverable (fatal fault or retry budget spent).
+    /// Replay-class recovery exhausted its retry budget; only `PlatformResetDone`
+    /// refills the budget and returns to `Railgated`.
+    Exhausted(Fault),
+    /// Deterministic fatal configuration/input error; terminal state.
     Failed(Fault),
 }
 
@@ -157,10 +181,14 @@ pub enum PmEvent {
     GoIdle,
     Busy,
     Railgate,
-    /// Platform executor completed the pending `PowerOff` or power-off half of `PowerCycle`.
-    PowerOffDone,
-    /// Platform executor failed or aborted the pending `PowerOff` / `PowerCycle`.
-    PowerOffFailed,
+    /// Platform executor completed the matching `PowerOff(op_id)` or `PowerCycle(op_id)`.
+    PowerOffDone(u32),
+    /// Platform executor aborted the matching `PowerOff(op_id)` / `PowerCycle(op_id)`
+    /// after hardware power/quiescence state may have been altered.
+    PowerOffFailed(u32),
+    /// Platform executor refused `PowerOff(op_id)` before touching hardware state
+    /// (original drained `Idle` state remains intact). Valid only from `PoweringOff`.
+    RailgateRefused(u32),
     PlatformResetDone,
 }
 
@@ -173,10 +201,11 @@ pub enum PmAction {
     Ready,
     /// Nothing to do.
     None,
-    /// Remove partition power (railgate entry); report `PowerOffDone`/`PowerOffFailed`.
-    PowerOff,
-    /// Remove power, report `PowerOffDone`/`PowerOffFailed`, then send `PowerOn` to replay.
-    PowerCycle,
+    /// Remove partition power (railgate entry); report completion with `op_id`.
+    PowerOff(u32),
+    /// Remove power, report `PowerOffDone(op_id)`/`PowerOffFailed(op_id)`, then
+    /// send `PowerOn` to replay.
+    PowerCycle(u32),
     /// Keep DMA buffers pinned and request a platform reset.
     HoldPinned,
     /// Give up; report the fault.
@@ -191,11 +220,16 @@ pub struct InvalidTransition {
 }
 
 /// `GV11B` runtime PM and recovery state machine.
+///
+/// Must be driven serially by a single synchronous executor. Each `PowerOff(op_id)`
+/// and `PowerCycle(op_id)` carries a monotonic correlation ID so stale or duplicate
+/// completions from earlier cycles are rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gv11bPm {
     state: PmState,
     retry_budget: u8,
     retries_left: u8,
+    next_op_id: u32,
 }
 
 impl Gv11bPm {
@@ -205,6 +239,7 @@ impl Gv11bPm {
             state: PmState::Railgated,
             retry_budget,
             retries_left: retry_budget,
+            next_op_id: 1,
         }
     }
 
@@ -240,29 +275,89 @@ impl Gv11bPm {
             (PmState::Active | PmState::Idle, PmEvent::RuntimeFault(fault)) => {
                 Ok(self.recover(fault))
             }
+            (PmState::PoweringOff { op_id, pending_pin }, PmEvent::RuntimeFault(fault))
+                if matches!(classify(fault), Recovery::PinUntilPlatformReset) =>
+            {
+                self.enter(
+                    PmState::PoweringOff {
+                        op_id,
+                        pending_pin: Some(pending_pin.unwrap_or(fault)),
+                    },
+                    PmAction::None,
+                )
+            }
+            (
+                PmState::PowerCycling {
+                    op_id,
+                    fault: cycle_fault,
+                    pending_pin,
+                },
+                PmEvent::RuntimeFault(fault),
+            ) if matches!(classify(fault), Recovery::PinUntilPlatformReset) => self.enter(
+                PmState::PowerCycling {
+                    op_id,
+                    fault: cycle_fault,
+                    pending_pin: Some(pending_pin.unwrap_or(fault)),
+                },
+                PmAction::None,
+            ),
             (PmState::Active, PmEvent::GoIdle) => self.enter(PmState::Idle, PmAction::None),
             (PmState::Idle, PmEvent::Busy) => self.enter(PmState::Active, PmAction::None),
             (PmState::Idle, PmEvent::Railgate) => {
-                self.enter(PmState::PoweringOff, PmAction::PowerOff)
+                let op_id = self.alloc_op_id();
+                self.enter(
+                    PmState::PoweringOff {
+                        op_id,
+                        pending_pin: None,
+                    },
+                    PmAction::PowerOff(op_id),
+                )
             }
-            (PmState::PoweringOff, PmEvent::PowerOffDone) => {
-                self.enter(PmState::Railgated, PmAction::None)
+            (
+                PmState::PoweringOff { op_id, pending_pin }
+                | PmState::PowerCycling {
+                    op_id, pending_pin, ..
+                },
+                PmEvent::PowerOffDone(id),
+            ) if id == op_id => self.finish_power_off(pending_pin, PmState::Railgated),
+            (PmState::PoweringOff { op_id, pending_pin }, PmEvent::RailgateRefused(id))
+                if id == op_id =>
+            {
+                self.finish_power_off(pending_pin, PmState::Idle)
             }
-            (PmState::PoweringOff, PmEvent::PowerOffFailed) => {
-                self.enter(PmState::Idle, PmAction::None)
+            (
+                PmState::PoweringOff { op_id, pending_pin }
+                | PmState::PowerCycling {
+                    op_id, pending_pin, ..
+                },
+                PmEvent::PowerOffFailed(id),
+            ) if id == op_id => {
+                let pin = pending_pin.unwrap_or(Fault::PowerOffFailed);
+                self.enter(PmState::Pinned(pin), PmAction::HoldPinned)
             }
-            (PmState::PowerCycling(_), PmEvent::PowerOffDone) => {
-                self.enter(PmState::Railgated, PmAction::None)
-            }
-            (PmState::PowerCycling(fault), PmEvent::PowerOffFailed) => {
-                self.enter(PmState::Failed(fault), PmAction::Abort(fault))
-            }
-            (PmState::Pinned(_), PmEvent::PlatformResetDone) => {
+            (PmState::Pinned(_) | PmState::Exhausted(_), PmEvent::PlatformResetDone) => {
                 self.retries_left = self.retry_budget;
                 self.enter(PmState::Railgated, PmAction::None)
             }
             _ => Err(invalid),
         }
+    }
+
+    fn alloc_op_id(&mut self) -> u32 {
+        let id = self.next_op_id;
+        self.next_op_id = self.next_op_id.wrapping_add(1);
+        id
+    }
+
+    fn finish_power_off(
+        &mut self,
+        pending_pin: Option<Fault>,
+        clean_state: PmState,
+    ) -> Result<PmAction, InvalidTransition> {
+        if let Some(pin) = pending_pin {
+            return self.enter(PmState::Pinned(pin), PmAction::HoldPinned);
+        }
+        self.enter(clean_state, PmAction::None)
     }
 
     fn enter(&mut self, state: PmState, action: PmAction) -> Result<PmAction, InvalidTransition> {
@@ -289,10 +384,19 @@ impl Gv11bPm {
             }
             Recovery::Replay if self.retries_left > 0 => {
                 self.retries_left -= 1;
-                self.state = PmState::PowerCycling(fault);
-                PmAction::PowerCycle
+                let op_id = self.alloc_op_id();
+                self.state = PmState::PowerCycling {
+                    op_id,
+                    fault,
+                    pending_pin: None,
+                };
+                PmAction::PowerCycle(op_id)
             }
-            Recovery::Replay | Recovery::Fatal => {
+            Recovery::Replay => {
+                self.state = PmState::Exhausted(fault);
+                PmAction::Abort(fault)
+            }
+            Recovery::Fatal => {
                 self.state = PmState::Failed(fault);
                 PmAction::Abort(fault)
             }
@@ -305,7 +409,15 @@ mod tests {
     use super::*;
     use crate::gpu::gv11b_acr::QuiesceFailure;
 
-    const TIMEOUT: Fault = Fault::Fb(gv11b_fb::Error::Timeout);
+    const TIMEOUT: Fault = Fault::Fb {
+        err: gv11b_fb::Error::Timeout,
+        quiesced: true,
+    };
+
+    const TIMEOUT_UNQUIESCED: Fault = Fault::Fb {
+        err: gv11b_fb::Error::Timeout,
+        quiesced: false,
+    };
 
     /// Drives a full boot, returning the stages requested in order.
     fn boot(pm: &mut Gv11bPm) -> [Option<Gv11bStage>; ORDERED_STAGES.len()] {
@@ -347,36 +459,114 @@ mod tests {
         assert_eq!(pm.step(PmEvent::GoIdle), Ok(PmAction::None));
         assert_eq!(pm.step(PmEvent::Busy), Ok(PmAction::None));
         assert_eq!(pm.step(PmEvent::GoIdle), Ok(PmAction::None));
-        assert_eq!(pm.step(PmEvent::Railgate), Ok(PmAction::PowerOff));
-        assert_eq!(pm.state(), PmState::PoweringOff);
+        let PmAction::PowerOff(op) = pm.step(PmEvent::Railgate).unwrap() else {
+            panic!("expected PowerOff");
+        };
+        assert_eq!(
+            pm.state(),
+            PmState::PoweringOff {
+                op_id: op,
+                pending_pin: None,
+            }
+        );
         // PowerOn must wait until PowerOffDone completes the railgate.
         assert!(pm.step(PmEvent::PowerOn).is_err());
-        assert_eq!(pm.step(PmEvent::PowerOffDone), Ok(PmAction::None));
+        assert_eq!(pm.step(PmEvent::PowerOffDone(op)), Ok(PmAction::None));
         assert_eq!(pm.state(), PmState::Railgated);
         boot(&mut pm);
     }
 
     #[test]
-    fn power_off_failure_preserves_recovery_boundaries() {
+    fn railgate_refused_returns_to_idle_while_power_off_failed_pins() {
         let mut pm = Gv11bPm::new(1);
         boot(&mut pm);
         pm.step(PmEvent::GoIdle).unwrap();
-        assert_eq!(pm.step(PmEvent::Railgate), Ok(PmAction::PowerOff));
-        assert_eq!(pm.step(PmEvent::PowerOffFailed), Ok(PmAction::None));
+        let PmAction::PowerOff(op1) = pm.step(PmEvent::Railgate).unwrap() else {
+            panic!("expected PowerOff");
+        };
+        assert_eq!(pm.step(PmEvent::RailgateRefused(op1)), Ok(PmAction::None));
         assert_eq!(pm.state(), PmState::Idle);
         assert!(pm.step(PmEvent::PowerOn).is_err());
 
+        // Stale op1 completion is rejected once back in Idle or a later op.
+        assert!(pm.step(PmEvent::PowerOffDone(op1)).is_err());
+
+        let PmAction::PowerOff(op2) = pm.step(PmEvent::Railgate).unwrap() else {
+            panic!("expected PowerOff");
+        };
+        assert_ne!(op1, op2);
+        assert!(pm.step(PmEvent::PowerOffDone(op1)).is_err());
         assert_eq!(
-            pm.step(PmEvent::RuntimeFault(TIMEOUT)),
-            Ok(PmAction::PowerCycle)
+            pm.step(PmEvent::PowerOffFailed(op2)),
+            Ok(PmAction::HoldPinned)
         );
-        assert_eq!(pm.state(), PmState::PowerCycling(TIMEOUT));
+        assert_eq!(pm.state(), PmState::Pinned(Fault::PowerOffFailed));
+        assert_eq!(pm.step(PmEvent::PlatformResetDone), Ok(PmAction::None));
+        assert_eq!(pm.state(), PmState::Railgated);
+    }
+
+    #[test]
+    fn power_cycle_failure_pins_until_platform_reset() {
+        let mut pm = Gv11bPm::new(1);
+        boot(&mut pm);
+        let PmAction::PowerCycle(op) = pm.step(PmEvent::RuntimeFault(TIMEOUT)).unwrap() else {
+            panic!("expected PowerCycle");
+        };
+        assert_eq!(
+            pm.state(),
+            PmState::PowerCycling {
+                op_id: op,
+                fault: TIMEOUT,
+                pending_pin: None,
+            }
+        );
+        assert!(pm.step(PmEvent::RailgateRefused(op)).is_err());
+        assert_eq!(
+            pm.step(PmEvent::PowerOffFailed(op)),
+            Ok(PmAction::HoldPinned)
+        );
+        assert_eq!(pm.state(), PmState::Pinned(Fault::PowerOffFailed));
+        assert_eq!(pm.step(PmEvent::PlatformResetDone), Ok(PmAction::None));
+        assert_eq!(pm.state(), PmState::Railgated);
+        assert_eq!(pm.retries_left(), 1);
+    }
+
+    #[test]
+    fn unquiesced_fault_during_pending_power_off_forces_pin_on_completion() {
+        let mut pm = Gv11bPm::new(2);
+        boot(&mut pm);
+        pm.step(PmEvent::GoIdle).unwrap();
+        let PmAction::PowerOff(op) = pm.step(PmEvent::Railgate).unwrap() else {
+            panic!("expected PowerOff");
+        };
+        assert_eq!(
+            pm.step(PmEvent::RuntimeFault(TIMEOUT_UNQUIESCED)),
+            Ok(PmAction::None)
+        );
+        // Completing power-off or refusing railgate must still hold pinned until reset.
+        assert_eq!(pm.step(PmEvent::PowerOffDone(op)), Ok(PmAction::HoldPinned));
+        assert_eq!(pm.state(), PmState::Pinned(TIMEOUT_UNQUIESCED));
         assert!(pm.step(PmEvent::PowerOn).is_err());
+        assert_eq!(pm.step(PmEvent::PlatformResetDone), Ok(PmAction::None));
+        assert_eq!(pm.state(), PmState::Railgated);
+    }
+
+    #[test]
+    fn unquiesced_fault_during_power_cycle_blocks_replay() {
+        let mut pm = Gv11bPm::new(2);
+        boot(&mut pm);
+        let PmAction::PowerCycle(op) = pm.step(PmEvent::RuntimeFault(TIMEOUT)).unwrap() else {
+            panic!("expected PowerCycle");
+        };
         assert_eq!(
-            pm.step(PmEvent::PowerOffFailed),
-            Ok(PmAction::Abort(TIMEOUT))
+            pm.step(PmEvent::RuntimeFault(TIMEOUT_UNQUIESCED)),
+            Ok(PmAction::None)
         );
-        assert_eq!(pm.state(), PmState::Failed(TIMEOUT));
+        assert_eq!(pm.step(PmEvent::PowerOffDone(op)), Ok(PmAction::HoldPinned));
+        assert_eq!(pm.state(), PmState::Pinned(TIMEOUT_UNQUIESCED));
+        assert!(pm.step(PmEvent::PowerOn).is_err());
+        assert_eq!(pm.step(PmEvent::PlatformResetDone), Ok(PmAction::None));
+        assert_eq!(pm.retries_left(), 2);
     }
 
     #[test]
@@ -405,25 +595,36 @@ mod tests {
     }
 
     #[test]
-    fn transient_fault_power_cycles_until_budget_spent() {
+    fn transient_fault_exhausted_can_recover_after_platform_reset() {
         let mut pm = Gv11bPm::new(1);
         boot(&mut pm);
-        assert_eq!(
-            pm.step(PmEvent::RuntimeFault(TIMEOUT)),
-            Ok(PmAction::PowerCycle)
-        );
+        let PmAction::PowerCycle(op) = pm.step(PmEvent::RuntimeFault(TIMEOUT)).unwrap() else {
+            panic!("expected PowerCycle");
+        };
         assert_eq!(
             (pm.state(), pm.retries_left()),
-            (PmState::PowerCycling(TIMEOUT), 0)
+            (
+                PmState::PowerCycling {
+                    op_id: op,
+                    fault: TIMEOUT,
+                    pending_pin: None,
+                },
+                0
+            )
         );
-        assert_eq!(pm.step(PmEvent::PowerOffDone), Ok(PmAction::None));
+        assert_eq!(pm.step(PmEvent::PowerOffDone(op)), Ok(PmAction::None));
         assert_eq!(pm.state(), PmState::Railgated);
         pm.step(PmEvent::PowerOn).unwrap();
         assert_eq!(
             pm.step(PmEvent::StageFailed(Gv11bStage::Identify, TIMEOUT)),
             Ok(PmAction::Abort(TIMEOUT))
         );
-        assert_eq!(pm.state(), PmState::Failed(TIMEOUT));
+        assert_eq!(pm.state(), PmState::Exhausted(TIMEOUT));
+        assert!(pm.step(PmEvent::PowerOn).is_err());
+        assert_eq!(pm.step(PmEvent::PlatformResetDone), Ok(PmAction::None));
+        assert_eq!(pm.state(), PmState::Railgated);
+        assert_eq!(pm.retries_left(), 1);
+        boot(&mut pm);
     }
 
     #[test]
@@ -431,12 +632,11 @@ mod tests {
         let mut pm = Gv11bPm::new(2);
         boot(&mut pm);
         pm.step(PmEvent::GoIdle).unwrap();
-        assert_eq!(
-            pm.step(PmEvent::RuntimeFault(TIMEOUT)),
-            Ok(PmAction::PowerCycle)
-        );
+        let PmAction::PowerCycle(op) = pm.step(PmEvent::RuntimeFault(TIMEOUT)).unwrap() else {
+            panic!("expected PowerCycle");
+        };
         assert_eq!(pm.retries_left(), 1);
-        assert_eq!(pm.step(PmEvent::PowerOffDone), Ok(PmAction::None));
+        assert_eq!(pm.step(PmEvent::PowerOffDone(op)), Ok(PmAction::None));
         boot(&mut pm);
         assert_eq!(pm.retries_left(), 2);
     }
@@ -467,7 +667,7 @@ mod tests {
     }
 
     #[test]
-    fn fatal_faults_abort_without_retry() {
+    fn fatal_faults_abort_without_retry_and_ignore_platform_reset() {
         let fault = Fault::Bringup(BringupError::UnalignedWpr);
         let mut pm = Gv11bPm::new(5);
         pm.step(PmEvent::PowerOn).unwrap();
@@ -478,6 +678,8 @@ mod tests {
         assert_eq!(pm.state(), PmState::Failed(fault));
         assert_eq!(pm.retries_left(), 5);
         assert!(pm.step(PmEvent::PowerOn).is_err());
+        assert!(pm.step(PmEvent::PlatformResetDone).is_err());
+        assert_eq!(pm.state(), PmState::Failed(fault));
     }
 
     #[test]
@@ -503,16 +705,34 @@ mod tests {
         ] {
             assert_eq!(classify(Fault::Acr(err)), Recovery::Fatal);
         }
-        assert_eq!(
-            classify(Fault::Fb(gv11b_fb::Error::Io(io))),
-            Recovery::Replay
-        );
+        for err in [gv11b_fb::Error::Io(io), gv11b_fb::Error::Timeout] {
+            assert_eq!(
+                classify(Fault::Fb {
+                    err,
+                    quiesced: true,
+                }),
+                Recovery::Replay
+            );
+            assert_eq!(
+                classify(Fault::Fb {
+                    err,
+                    quiesced: false,
+                }),
+                Recovery::PinUntilPlatformReset
+            );
+        }
         for err in [
             gv11b_fb::Error::AddressRange,
             gv11b_fb::Error::Alignment,
             gv11b_fb::Error::VideoAperture,
         ] {
-            assert_eq!(classify(Fault::Fb(err)), Recovery::Fatal);
+            assert_eq!(
+                classify(Fault::Fb {
+                    err,
+                    quiesced: true,
+                }),
+                Recovery::Fatal
+            );
         }
         assert_eq!(classify(Fault::WprReadTimeout), Recovery::Replay);
         assert_eq!(
@@ -527,6 +747,10 @@ mod tests {
                 status: io,
                 quiesced: false,
             }),
+            Recovery::PinUntilPlatformReset
+        );
+        assert_eq!(
+            classify(Fault::PowerOffFailed),
             Recovery::PinUntilPlatformReset
         );
         assert_eq!(

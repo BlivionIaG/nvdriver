@@ -62,14 +62,11 @@ pub enum Fault {
         err: gv11b_fb::Error,
         quiesced: bool,
     },
+    /// `gv11b_acr` boot or WPR1 read fault. Transient errors (including
+    /// `WprReadTimeout`) replay only when the caller has confirmed GR/engine
+    /// quiescence; deterministic ones such as `InvalidWpr` are fatal.
     Acr {
         err: gv11b_acr::Error,
-        gr_quiesced: bool,
-    },
-    /// `gv11b_acr::read_wpr_info` exhausted its 16 index-echo polls; kept
-    /// distinct from `Acr { err: Error::InvalidWpr, .. }` so transient WPR
-    /// read-poll exhaustion can replay when active GR/engines are quiesced.
-    WprReadTimeout {
         gr_quiesced: bool,
     },
     /// `gv11b_gr` returns raw `NvStatus` (PRI error, timeout, mailbox fail)
@@ -102,30 +99,23 @@ pub const fn classify(fault: Fault) -> Recovery {
         Fault::Bringup(_) => Recovery::Fatal,
         Fault::Fb { err, quiesced } => classify_fb(err, quiesced),
         Fault::Acr { err, gr_quiesced } => classify_acr(err, gr_quiesced),
-        Fault::WprReadTimeout { gr_quiesced }
-        | Fault::Gr {
-            quiesced: gr_quiesced,
-            ..
-        } => {
-            if gr_quiesced {
-                Recovery::Replay
-            } else {
-                Recovery::PinUntilPlatformReset
-            }
-        }
+        Fault::Gr { quiesced, .. } => replay_if_quiesced(quiesced),
         Fault::PowerOffFailed => Recovery::PinUntilPlatformReset,
+    }
+}
+
+/// A transient fault may replay only once in-flight DMA is confirmed stopped.
+const fn replay_if_quiesced(quiesced: bool) -> Recovery {
+    if quiesced {
+        Recovery::Replay
+    } else {
+        Recovery::PinUntilPlatformReset
     }
 }
 
 const fn classify_fb(err: gv11b_fb::Error, quiesced: bool) -> Recovery {
     match err {
-        gv11b_fb::Error::Io(_) | gv11b_fb::Error::Timeout => {
-            if quiesced {
-                Recovery::Replay
-            } else {
-                Recovery::PinUntilPlatformReset
-            }
-        }
+        gv11b_fb::Error::Io(_) | gv11b_fb::Error::Timeout => replay_if_quiesced(quiesced),
         gv11b_fb::Error::AddressRange
         | gv11b_fb::Error::Alignment
         | gv11b_fb::Error::VideoAperture => Recovery::Fatal,
@@ -139,12 +129,8 @@ const fn classify_acr(err: gv11b_acr::Error, gr_quiesced: bool) -> Recovery {
         E::HaltTimeoutUnquiesced(_) | E::PostStartIoUnquiesced { .. } => {
             Recovery::PinUntilPlatformReset
         }
-        E::Io(_) | E::ScrubTimeout | E::HaltTimeout | E::AcrFailed(_) => {
-            if gr_quiesced {
-                Recovery::Replay
-            } else {
-                Recovery::PinUntilPlatformReset
-            }
+        E::Io(_) | E::WprReadTimeout | E::ScrubTimeout | E::HaltTimeout | E::AcrFailed(_) => {
+            replay_if_quiesced(gr_quiesced)
         }
         E::Fw(_)
         | E::Truncated
@@ -170,11 +156,13 @@ pub enum PmState {
     /// Idle and drained; may be railgated or reactivated.
     Idle,
     /// Waiting for platform executor to complete `PmAction::PowerOff(op_id)`.
+    /// A `PlatformResetDone` here supersedes a completion that never arrives.
     PoweringOff {
         op_id: u32,
         pending_pin: Option<Fault>,
     },
     /// Waiting for platform executor to complete `PmAction::PowerCycle(op_id)`.
+    /// A `PlatformResetDone` here supersedes a completion that never arrives.
     PowerCycling {
         op_id: u32,
         fault: Fault,
@@ -207,6 +195,10 @@ pub enum PmEvent {
     /// Platform executor refused `PowerOff(op_id)` before touching hardware state
     /// (original drained `Idle` state remains intact). Valid only from `PoweringOff`.
     RailgateRefused(u32),
+    /// The platform reset the GPU partition. Valid from `Pinned`, `Exhausted`,
+    /// `PoweringOff` and `PowerCycling`: it refills the retry budget, returns to
+    /// `Railgated` and makes any outstanding `op_id` stale, so a power-off whose
+    /// completion was lost cannot wedge the machine.
     PlatformResetDone,
 }
 
@@ -353,7 +345,13 @@ impl Gv11bPm {
                 let pin = pending_pin.unwrap_or(Fault::PowerOffFailed);
                 self.enter(PmState::Pinned(pin), PmAction::HoldPinned)
             }
-            (PmState::Pinned(_) | PmState::Exhausted(_), PmEvent::PlatformResetDone) => {
+            (
+                PmState::Pinned(_)
+                | PmState::Exhausted(_)
+                | PmState::PoweringOff { .. }
+                | PmState::PowerCycling { .. },
+                PmEvent::PlatformResetDone,
+            ) => {
                 self.retries_left = self.retry_budget;
                 self.enter(PmState::Railgated, PmAction::None)
             }
@@ -724,6 +722,7 @@ mod tests {
         };
         for err in [
             A::Io(io),
+            A::WprReadTimeout,
             A::ScrubTimeout,
             A::HaltTimeout,
             A::AcrFailed(acr_status),
@@ -787,14 +786,6 @@ mod tests {
             );
         }
         assert_eq!(
-            classify(Fault::WprReadTimeout { gr_quiesced: true }),
-            Recovery::Replay
-        );
-        assert_eq!(
-            classify(Fault::WprReadTimeout { gr_quiesced: false }),
-            Recovery::PinUntilPlatformReset
-        );
-        assert_eq!(
             classify(Fault::Gr {
                 status: io,
                 quiesced: true,
@@ -822,7 +813,10 @@ mod tests {
     fn runtime_wpr_or_acr_without_gr_quiescence_pins_instead_of_replaying() {
         let mut pm = Gv11bPm::new(2);
         boot(&mut pm);
-        let unquiesced_wpr = Fault::WprReadTimeout { gr_quiesced: false };
+        let unquiesced_wpr = Fault::Acr {
+            err: gv11b_acr::Error::WprReadTimeout,
+            gr_quiesced: false,
+        };
         assert_eq!(
             pm.step(PmEvent::RuntimeFault(unquiesced_wpr)),
             Ok(PmAction::HoldPinned)
@@ -841,5 +835,71 @@ mod tests {
             Ok(PmAction::HoldPinned)
         );
         assert_eq!(pm.state(), PmState::Pinned(unquiesced_acr));
+    }
+
+    #[test]
+    fn platform_reset_supersedes_lost_power_off_completion() {
+        // Railgate whose completion is lost: the reset returns to Railgated.
+        let mut pm = Gv11bPm::new(2);
+        boot(&mut pm);
+        pm.step(PmEvent::GoIdle).unwrap();
+        let PmAction::PowerOff(off) = pm.step(PmEvent::Railgate).unwrap() else {
+            panic!("expected PowerOff");
+        };
+        assert_eq!(pm.step(PmEvent::PlatformResetDone), Ok(PmAction::None));
+        assert_eq!(pm.state(), PmState::Railgated);
+        assert!(pm.step(PmEvent::PowerOffDone(off)).is_err());
+        boot(&mut pm);
+
+        // Replay power cycle whose completion is lost: the budget is refilled.
+        let PmAction::PowerCycle(cycle) = pm.step(PmEvent::RuntimeFault(TIMEOUT)).unwrap() else {
+            panic!("expected PowerCycle");
+        };
+        assert_eq!(pm.retries_left(), 1);
+        assert_eq!(pm.step(PmEvent::PlatformResetDone), Ok(PmAction::None));
+        assert_eq!((pm.state(), pm.retries_left()), (PmState::Railgated, 2));
+        assert!(pm.step(PmEvent::PowerOffDone(cycle)).is_err());
+        assert!(pm.step(PmEvent::PowerOffFailed(cycle)).is_err());
+        boot(&mut pm);
+    }
+
+    #[test]
+    fn platform_reset_clears_pin_queued_during_pending_power_off() {
+        let mut pm = Gv11bPm::new(1);
+        boot(&mut pm);
+        pm.step(PmEvent::GoIdle).unwrap();
+        pm.step(PmEvent::Railgate).unwrap();
+        assert_eq!(
+            pm.step(PmEvent::RuntimeFault(TIMEOUT_UNQUIESCED)),
+            Ok(PmAction::None)
+        );
+        assert_eq!(pm.step(PmEvent::PlatformResetDone), Ok(PmAction::None));
+        assert_eq!(pm.state(), PmState::Railgated);
+        boot(&mut pm);
+    }
+
+    #[test]
+    fn wpr_read_timeout_replays_only_when_gr_quiesced() {
+        let quiesced = Fault::Acr {
+            err: gv11b_acr::Error::WprReadTimeout,
+            gr_quiesced: true,
+        };
+        let mut pm = Gv11bPm::new(1);
+        boot(&mut pm);
+        let PmAction::PowerCycle(op) = pm.step(PmEvent::RuntimeFault(quiesced)).unwrap() else {
+            panic!("expected PowerCycle");
+        };
+        assert_eq!(pm.step(PmEvent::PowerOffDone(op)), Ok(PmAction::None));
+        boot(&mut pm);
+
+        let invalid = Fault::Acr {
+            err: gv11b_acr::Error::InvalidWpr,
+            gr_quiesced: true,
+        };
+        assert_eq!(
+            pm.step(PmEvent::RuntimeFault(invalid)),
+            Ok(PmAction::Abort(invalid))
+        );
+        assert_eq!(pm.state(), PmState::Failed(invalid));
     }
 }

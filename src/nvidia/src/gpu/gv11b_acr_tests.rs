@@ -8,6 +8,8 @@ use std::vec::Vec;
 const ACR_FILE_BYTES: usize = 24832;
 const DATA_OFFSET: usize = 0x200;
 const OS_DATA: usize = 0x2c00;
+const TEST_ERR_TIMEOUT: NvStatus = NvStatus(0x65);
+const TEST_ERR_GENERIC: NvStatus = NvStatus(0xffff);
 
 fn put(buf: &mut [u8], off: usize, value: u32) {
     buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
@@ -68,6 +70,10 @@ struct Mock {
     mailbox0_after: u32,
     bar0_error: u32,
     wpr_stale_reads: u32,
+    fail_write: Option<(u32, NvStatus)>,
+    fail_read_on: Option<(u32, NvStatus)>,
+    fail_engine_readback: bool,
+    drop_engine_reset_bit: bool,
 }
 
 impl Mock {
@@ -97,7 +103,23 @@ impl Mock {
 
 impl RegisterIo for Mock {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        if let Some((r, st)) = self.fail_read_on {
+            if r == offset {
+                return Err(st);
+            }
+        }
         let stored = self.regs.get(&offset).copied().unwrap_or(0);
+        if offset == PMU_ENGINE
+            && stored & ENGINE_RESET != 0
+            && self.writes.iter().any(|&(r, _)| r == PMU_DMACTL)
+        {
+            if self.fail_engine_readback {
+                return Err(TEST_ERR_TIMEOUT);
+            }
+            if self.drop_engine_reset_bit {
+                return Ok(stored & !ENGINE_RESET);
+            }
+        }
         Ok(match offset {
             PMU_DMACTL if self.scrub_stuck => DMACTL_SCRUBBING,
             PMU_CPUCTL if self.halt => CPUCTL_HALTED,
@@ -116,7 +138,15 @@ impl RegisterIo for Mock {
     }
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        if let Some((r, st)) = self.fail_write {
+            if r == offset {
+                return Err(st);
+            }
+        }
         self.writes.push((offset, value));
+        if offset == PMU_BAR0_ERROR_STATUS {
+            self.bar0_error &= !value;
+        }
         self.regs.insert(offset, value);
         Ok(())
     }
@@ -244,6 +274,17 @@ fn gv11b_hs_acr_image_rejects_malformed() {
     rejects(|f| put(f, 0x148 + 0x18, 0x2afe), Error::InvalidBounds);
     // Offset overflow.
     rejects(|f| put(f, 0x148 + 0x14, 0xffff_ff00), Error::InvalidBounds);
+    // Empty declared HS header (`header_offset == data_offset`) must be rejected.
+    rejects(|f| put(f, 0x0c, DATA_OFFSET as u32), Error::InvalidBounds);
+    // Signature slot overlapping host-patched flcn_acr_desc_v1 fields [0x214, 0x268).
+    rejects(
+        |f| put(f, 0x140, (OS_DATA + 0x258) as u32),
+        Error::InvalidBounds,
+    );
+    rejects(
+        |f| put(f, 0x140, (OS_DATA + 0x210) as u32),
+        Error::InvalidBounds,
+    );
     // Overlapping block-padded IMEM segments.
     rejects(|f| put(f, 0x148 + 0x04, 0x104), Error::InvalidBounds);
 }
@@ -614,6 +655,7 @@ fn gv11b_hs_acr_honors_nonzero_and_gapped_imem_offsets() {
         m.writes_to(PMU_IMEMC),
         [1 << 24 | 0x100, 1 << 24 | 1 << 28 | 0x300]
     );
+    assert_eq!(m.writes_to(PMU_BOOTVEC), [0x100]);
 
     // Declared app_code end (0x2c00) exceeds IMEM capacity (0x2b00), even though
     // packed segment sizes (0x100 + 0x2900 = 0x2a00) would have fit.
@@ -640,10 +682,87 @@ fn gv11b_run_pmu_hs_acr_failures() {
 
     let mut m = Mock::pmu(0);
     m.bar0_error = 0x1;
-    assert!(matches!(
+    assert_eq!(
         run(&mut m, &NCOH_INST).0,
-        Err(Error::AcrFailed(_))
-    ));
+        Err(Error::AcrFailed(AcrStatus {
+            mailbox0: 0,
+            mailbox1: 0,
+            bar0_error: 0x1,
+            ecc_status: 0,
+        }))
+    );
+    // Nonzero BAR0 fault was acknowledged by W1C write-back so a healthy retry succeeds.
+    assert_eq!(m.writes_to(PMU_BAR0_ERROR_STATUS), [0x1]);
+    assert!(run(&mut m, &NCOH_INST).0.is_ok());
+
+    // Zero BAR0 status must not emit a write to PMU_BAR0_ERROR_STATUS.
+    let mut m = Mock::pmu(0);
+    assert!(run(&mut m, &NCOH_INST).0.is_ok());
+    assert!(m.writes_to(PMU_BAR0_ERROR_STATUS).is_empty());
+
+    // A failing BAR0 status write-back must not mask the captured AcrFailed status.
+    let mut m = Mock::pmu(0);
+    m.bar0_error = 0x5;
+    m.fail_write = Some((PMU_BAR0_ERROR_STATUS, TEST_ERR_TIMEOUT));
+    assert_eq!(
+        run(&mut m, &NCOH_INST).0,
+        Err(Error::AcrFailed(AcrStatus {
+            mailbox0: 0,
+            mailbox1: 0,
+            bar0_error: 0x5,
+            ecc_status: 0,
+        }))
+    );
+
+    // Timeout with unconfirmed reset readback reports HaltTimeoutUnquiesced.
+    let mut m = Mock::pmu(0);
+    m.halt = false;
+    m.fail_engine_readback = true;
+    assert_eq!(
+        run(&mut m, &NCOH_INST).0,
+        Err(Error::HaltTimeoutUnquiesced(QuiesceFailure::Io(
+            TEST_ERR_TIMEOUT
+        )))
+    );
+
+    let mut m = Mock::pmu(0);
+    m.halt = false;
+    m.drop_engine_reset_bit = true;
+    assert_eq!(
+        run(&mut m, &NCOH_INST).0,
+        Err(Error::HaltTimeoutUnquiesced(
+            QuiesceFailure::ResetNotAsserted(0)
+        ))
+    );
+
+    // STARTCPU write error triggers reset and reports quiesced vs unquiesced cleanly.
+    let mut m = Mock::pmu(0);
+    m.fail_write = Some((PMU_CPUCTL, TEST_ERR_GENERIC));
+    assert_eq!(run(&mut m, &NCOH_INST).0, Err(Error::Io(TEST_ERR_GENERIC)));
+    assert_eq!(m.writes_to(PMU_ENGINE), [ENGINE_RESET, 0, ENGINE_RESET]);
+
+    let mut m = Mock::pmu(0);
+    m.fail_write = Some((PMU_CPUCTL, TEST_ERR_GENERIC));
+    m.drop_engine_reset_bit = true;
+    assert_eq!(
+        run(&mut m, &NCOH_INST).0,
+        Err(Error::PostStartIoUnquiesced {
+            cause: TEST_ERR_GENERIC,
+            reset: QuiesceFailure::ResetNotAsserted(0),
+        })
+    );
+
+    // Post-start CPUCTL poll error with failed reset preserves both errors.
+    let mut m = Mock::pmu(0);
+    m.fail_read_on = Some((PMU_CPUCTL, TEST_ERR_TIMEOUT));
+    m.fail_engine_readback = true;
+    assert_eq!(
+        run(&mut m, &NCOH_INST).0,
+        Err(Error::PostStartIoUnquiesced {
+            cause: TEST_ERR_TIMEOUT,
+            reset: QuiesceFailure::Io(TEST_ERR_TIMEOUT),
+        })
+    );
 
     for ecc in [0x100u32, 0x200] {
         let mut m = Mock::pmu(0);

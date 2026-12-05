@@ -96,6 +96,13 @@ const BLOCK: u32 = 256;
 const FLAG_FORCE_PRIV_LOAD: u32 = 1 << 3;
 const MAX_LS_FALCONS: usize = 2;
 
+/// Reason `PMU_ENGINE` reset could not be confirmed after a post-start error or timeout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuiesceFailure {
+    Io(NvStatus),
+    ResetNotAsserted(u32),
+}
+
 /// Errors from `GV11B` ACR parsing, blob composition and PMU boot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -111,6 +118,14 @@ pub enum Error {
     DmemTooSmall,
     ScrubTimeout,
     HaltTimeout,
+    /// PMU timed out and `PMU_ENGINE` reset could not be confirmed; keep DMA buffers pinned.
+    HaltTimeoutUnquiesced(QuiesceFailure),
+    /// Post-start I/O failed (`STARTCPU` write or `CPUCTL` poll) and `PMU_ENGINE` reset could
+    /// not be confirmed; keep DMA buffers pinned while preserving the original `cause`.
+    PostStartIoUnquiesced {
+        cause: NvStatus,
+        reset: QuiesceFailure,
+    },
     AcrFailed(AcrStatus),
 }
 
@@ -283,16 +298,22 @@ fn is_words(size: u32) -> bool {
 pub fn parse_hs_acr_image(file: &[u8]) -> Result<HsAcrImage, Error> {
     let bin = gv11b_fw::parse_acr_header(file).map_err(Error::Fw)?;
     let file = &file[..bin.bin_size as usize];
-    let hs = bin.header_offset as usize;
-    let sig_dbg_off = word(file, hs)?;
-    let sig_size = word(file, hs + 0x04)?;
-    let sig_prod_off = word(file, hs + 0x08)?;
-    let sig_prod_size = word(file, hs + 0x0c)?;
-    let sig_patch_loc = word(file, word(file, hs + 0x10)? as usize)?;
-    let sig_index = word(file, word(file, hs + 0x14)? as usize)?;
-    let load_off = word(file, hs + 0x18)?;
+    let hdr = bin.header(file).ok_or(Error::InvalidBounds)?;
+    let sig_dbg_off = word(hdr, 0x00).map_err(|_| Error::InvalidBounds)?;
+    let sig_size = word(hdr, 0x04).map_err(|_| Error::InvalidBounds)?;
+    let sig_prod_off = word(hdr, 0x08).map_err(|_| Error::InvalidBounds)?;
+    let sig_prod_size = word(hdr, 0x0c).map_err(|_| Error::InvalidBounds)?;
+    let sig_patch_loc = word(
+        file,
+        word(hdr, 0x10).map_err(|_| Error::InvalidBounds)? as usize,
+    )?;
+    let sig_index = word(
+        file,
+        word(hdr, 0x14).map_err(|_| Error::InvalidBounds)? as usize,
+    )?;
+    let load_off = word(hdr, 0x18).map_err(|_| Error::InvalidBounds)?;
     let load = load_off as usize;
-    let load_size = word(file, hs + 0x1c)?;
+    let load_size = word(hdr, 0x1c).map_err(|_| Error::InvalidBounds)?;
     let file_len = bin.bin_size;
     if load_size < 0x24 {
         return Err(Error::InvalidBounds);
@@ -339,6 +360,11 @@ fn check_load_layout(img: &HsAcrImage) -> Result<(), Error> {
         return Err(Error::InvalidBounds);
     }
     span(img.sig_patch_loc, img.sig_size, dmem_end)?;
+    let sig_lo = img.sig_patch_loc - img.data_off;
+    let sig_hi = sig_lo + img.sig_size;
+    if sig_lo < (DESC_BLOB_START + 8) as u32 && (DESC_WPR_OFFSET as u32) < sig_hi {
+        return Err(Error::InvalidBounds);
+    }
     if (img.data_size as usize) < ACR_DESC_V1_BYTES
         || !is_words(img.non_sec_code_size)
         || !is_words(img.app_code_size)
@@ -706,14 +732,22 @@ fn modify<R: RegisterIo>(io: &mut R, reg: u32, clear: u32, set: u32) -> Result<(
     Ok(())
 }
 
-/// Asserts `PMU_ENGINE` reset so an incomplete or timed-out PMU stops DMA.
-fn assert_pmu_reset<R: RegisterIo>(io: &mut R) -> Result<(), Error> {
-    modify(io, PMU_ENGINE, ENGINE_RESET, ENGINE_RESET)
+/// Asserts `PMU_ENGINE` reset and reads it back to flush posted writes and confirm quiescence.
+fn assert_pmu_reset<R: RegisterIo>(io: &mut R) -> Result<(), QuiesceFailure> {
+    modify(io, PMU_ENGINE, ENGINE_RESET, ENGINE_RESET).map_err(|err| match err {
+        Error::Io(status) => QuiesceFailure::Io(status),
+        _ => QuiesceFailure::ResetNotAsserted(0),
+    })?;
+    let val = io.read32(PMU_ENGINE).map_err(QuiesceFailure::Io)?;
+    if val & ENGINE_RESET == 0 {
+        return Err(QuiesceFailure::ResetNotAsserted(val));
+    }
+    Ok(())
 }
 
 /// `gv11b_pmu_engine_reset`: pulse `0x10a3c0` bit 0, then wait for IMEM/DMEM scrub.
 fn reset_pmu<R: RegisterIo, D: FnMut(u32)>(io: &mut R, delay: &mut D) -> Result<(), Error> {
-    assert_pmu_reset(io)?;
+    modify(io, PMU_ENGINE, ENGINE_RESET, ENGINE_RESET)?;
     delay(RESET_HOLD_US);
     modify(io, PMU_ENGINE, ENGINE_RESET, 0)?;
     if !poll(io, delay, PMU_DMACTL, DMACTL_SCRUBBING, 0, SCRUB_POLLS)? {
@@ -851,10 +885,18 @@ fn load_hs_image<R: RegisterIo>(
 /// dbg HS signature patched into `sig_patch_loc` during DMEM upload.
 ///
 /// Buffer-lifetime contract: `inst` and the WPR sysmem blob referenced by `file`
-/// must remain pinned while the PMU executes. On `Error::HaltTimeout` or a
-/// post-start `poll` I/O error, this asserts `PMU_ENGINE` reset (best-effort)
-/// before returning; if `assert_pmu_reset` itself cannot reach BAR0, callers
-/// must keep buffers pinned until GPU reset or platform quiesce completes.
+/// must remain pinned while the PMU executes. Before calling this function, the
+/// caller must make the blob and any initialized instance-block contents visible
+/// to the device (requiring a cache clean/publish on noncoherent mappings;
+/// coherent DMA allocations satisfy this without an explicit clean).
+///
+/// On `Error::HaltTimeout` or `Error::Io` after `CPUCTL_STARTCPU`, `PMU_ENGINE`
+/// reset has been asserted and confirmed by readback so buffers may be released.
+/// On `Error::HaltTimeoutUnquiesced` or `Error::PostStartIoUnquiesced`, reset
+/// confirmation failed and callers MUST keep buffers pinned until GPU/platform
+/// reset completes. When `PMU_BAR0_ERROR_STATUS` is nonzero, the observed value is
+/// written back to clear the latch before returning `Error::AcrFailed(status)`;
+/// any write-back I/O error is ignored so the captured status is never masked.
 pub fn run_pmu_hs_acr<R: RegisterIo, D: FnMut(u32)>(
     io: &mut R,
     mut delay: D,
@@ -870,8 +912,13 @@ pub fn run_pmu_hs_acr<R: RegisterIo, D: FnMut(u32)>(
     load_hs_image(io, file, img, image)?;
     io.write32(PMU_MAILBOX0, ACR_MAILBOX0_SENTINEL)?;
     io.write32(PMU_DMACTL, 0)?;
-    io.write32(PMU_BOOTVEC, 0)?;
-    io.write32(PMU_CPUCTL, CPUCTL_STARTCPU)?;
+    io.write32(PMU_BOOTVEC, img.non_sec_code_off)?;
+    if let Err(cause) = io.write32(PMU_CPUCTL, CPUCTL_STARTCPU) {
+        return match assert_pmu_reset(io) {
+            Ok(()) => Err(Error::Io(cause)),
+            Err(reset) => Err(Error::PostStartIoUnquiesced { cause, reset }),
+        };
+    }
     match poll(
         io,
         &mut delay,
@@ -882,8 +929,16 @@ pub fn run_pmu_hs_acr<R: RegisterIo, D: FnMut(u32)>(
     ) {
         Ok(true) => {}
         Ok(false) => {
-            let _ = assert_pmu_reset(io);
-            return Err(Error::HaltTimeout);
+            return match assert_pmu_reset(io) {
+                Ok(()) => Err(Error::HaltTimeout),
+                Err(reset) => Err(Error::HaltTimeoutUnquiesced(reset)),
+            };
+        }
+        Err(Error::Io(cause)) => {
+            return match assert_pmu_reset(io) {
+                Ok(()) => Err(Error::Io(cause)),
+                Err(reset) => Err(Error::PostStartIoUnquiesced { cause, reset }),
+            };
         }
         Err(err) => {
             let _ = assert_pmu_reset(io);
@@ -896,6 +951,9 @@ pub fn run_pmu_hs_acr<R: RegisterIo, D: FnMut(u32)>(
         bar0_error: io.read32(PMU_BAR0_ERROR_STATUS)?,
         ecc_status: io.read32(PMU_ECC_STATUS)?,
     };
+    if status.bar0_error != 0 {
+        let _ = io.write32(PMU_BAR0_ERROR_STATUS, status.bar0_error);
+    }
     if status.mailbox0 != 0
         || status.bar0_error != 0
         || status.ecc_status & PMU_ECC_UNCORRECTED_MASK != 0

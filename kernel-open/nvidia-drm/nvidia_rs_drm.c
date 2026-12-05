@@ -3196,6 +3196,29 @@ static struct pci_dev *nv_rs_drm_find_gpu_pci(void)
     return NULL;
 }
 
+static void nv_rs_drm_stop_and_drain_devices(void)
+{
+	struct nv_rs_drm_device *nv_dev, *tmp;
+	LIST_HEAD(to_free);
+
+	mutex_lock(&nv_rs_drm_reg_lock);
+	nv_rs_drm_exiting = true;
+	mutex_unlock(&nv_rs_drm_reg_lock);
+
+	nv_kms.set_drm_callbacks(NULL);
+
+	mutex_lock(&nv_rs_drm_reg_lock);
+	mutex_lock(&nv_rs_drm_list_lock);
+	list_splice_init(&nv_rs_drm_devices, &to_free);
+	mutex_unlock(&nv_rs_drm_list_lock);
+	mutex_unlock(&nv_rs_drm_reg_lock);
+
+	list_for_each_entry_safe(nv_dev, tmp, &to_free, link) {
+		list_del(&nv_dev->link);
+		nv_rs_drm_destroy_device(nv_dev);
+	}
+}
+
 static int __init nv_rs_drm_init(void)
 {
 	u32 gpu_ids[NV_RS_KMS_MAX_GPUS];
@@ -3221,7 +3244,7 @@ static int __init nv_rs_drm_init(void)
 	if (tegra_gv11b) {
 		ret = nv_rs_drm_register_gpu(NV_RS_DRM_PLAT_GPU_ID, NULL);
 		if (ret) {
-			nv_kms.set_drm_callbacks(NULL);
+			nv_rs_drm_stop_and_drain_devices();
 			destroy_workqueue(nv_rs_fence_wq);
 			nv_rs_fence_wq = NULL;
 			return ret;
@@ -3250,7 +3273,7 @@ static int __init nv_rs_drm_init(void)
 		if (pdev)
 			pci_dev_put(pdev);
 		if (ret) {
-			nv_kms.set_drm_callbacks(NULL);
+			nv_rs_drm_stop_and_drain_devices();
 			destroy_workqueue(nv_rs_fence_wq);
 			nv_rs_fence_wq = NULL;
 			return ret;
@@ -3262,25 +3285,7 @@ static int __init nv_rs_drm_init(void)
 
 static void __exit nv_rs_drm_exit(void)
 {
-	struct nv_rs_drm_device *nv_dev, *tmp;
-	LIST_HEAD(to_free);
-
-	mutex_lock(&nv_rs_drm_reg_lock);
-	nv_rs_drm_exiting = true;
-	mutex_unlock(&nv_rs_drm_reg_lock);
-
-	nv_kms.set_drm_callbacks(NULL);
-
-	mutex_lock(&nv_rs_drm_reg_lock);
-	mutex_lock(&nv_rs_drm_list_lock);
-	list_splice_init(&nv_rs_drm_devices, &to_free);
-	mutex_unlock(&nv_rs_drm_list_lock);
-	mutex_unlock(&nv_rs_drm_reg_lock);
-
-	list_for_each_entry_safe(nv_dev, tmp, &to_free, link) {
-		list_del(&nv_dev->link);
-		nv_rs_drm_destroy_device(nv_dev);
-	}
+	nv_rs_drm_stop_and_drain_devices();
 
 	/* Cancel any armed semsurf timeout works and drain deferred fence releases. */
 	for (;;) {

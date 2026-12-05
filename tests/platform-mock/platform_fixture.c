@@ -523,6 +523,16 @@ int main(void) {
         assert(g->irq_stuck_nonstall == 0x00000020U);
         assert(nv_rs_platform_irq_count(g) == 2UL);
 
+        /* A quarantined source is re-armed by the next thread run on its line once it has cleared,
+         * while a newly pending source that stays asserted is quarantined in turn. */
+        bar0[NV_RS_PMC_INTR_EN_1_OFF / 4] = 0x00000060U;
+        bar0[NV_RS_PMC_INTR_EN_SET_1 / 4] = 0U;
+        bar0[NV_RS_PMC_INTR_1_OFF / 4] = 0x00000040U;
+        assert(nv_rs_mock_fire_irq(1) == IRQ_HANDLED);
+        assert(bar0[NV_RS_PMC_INTR_EN_SET_1 / 4] == 0x00000020U);
+        assert(g->irq_stuck_nonstall == 0x00000040U);
+        bar0[NV_RS_PMC_INTR_1_OFF / 4] = 0U;
+
         /* BAR2 bind rejects pending BIND_STATUS timeout and preserves DMA record when free cannot unbind. */
         bar0[NV_RS_PBUS_BIND_STATUS_OFF / 4] = NV_RS_PBUS_BIND_STATUS_BAR2_MASK;
         assert(nv_rs_platform_bind_bar2(g) == -ETIMEDOUT);

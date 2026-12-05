@@ -1083,7 +1083,11 @@ static irqreturn_t nv_rs_platform_irq_top(int irq, void *cookie)
     return IRQ_WAKE_THREAD;
 }
 
-/* Re-arm cleared sources via EN_SET; quarantine sources still asserted to prevent IRQ storms. */
+/*
+ * Re-arm cleared sources via EN_SET. This driver has no unit handlers to service a source that stays
+ * asserted, so it stays masked (re-enabling a level source would storm) and the next thread run on
+ * the same line re-arms it once its status has cleared.
+ */
 static irqreturn_t nv_rs_platform_irq_thread(int irq, void *cookie)
 {
     struct nv_rs_platform_gpu *g = (struct nv_rs_platform_gpu *)cookie;
@@ -1112,8 +1116,9 @@ static irqreturn_t nv_rs_platform_irq_thread(int irq, void *cookie)
     }
 
     spin_lock_irqsave(&g->irq_lock, flags);
-    masked = *masked_ptr;
+    masked = *masked_ptr | *stuck_ptr;
     *masked_ptr = 0U;
+    *stuck_ptr = 0U;
     spin_unlock_irqrestore(&g->irq_lock, flags);
     if (!masked)
         return IRQ_HANDLED;

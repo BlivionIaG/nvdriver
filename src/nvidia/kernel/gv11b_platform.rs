@@ -1,9 +1,242 @@
-//! Stack-bounded `#![no_std]` kernel FFI helpers for Tegra194 `GV11B` firmware
-//! validation and unified-sysmem BAR2 setup.
-use core::slice;
-use nv_rs_core::{gpu::gv11b_fw, mmu::bar2};
+//! Stack-bounded `#![no_std]` kernel FFI helpers for Tegra194 `GV11B`: firmware
+//! validation, unified-sysmem BAR2 setup, and the cold bring-up steps driven by
+//! `platform_driver.c` (`tegra_gv11b_bringup` 3 = privring/FB/MMU/WPR1 probe,
+//! 4 = PMU HS ACR booting LS FECS/GPCCS, 5 = GR deltas + ctxsw handshake + ECC).
+//!
+//! Every register sequence lives in `nv_rs_core::gpu::{gv11b_fb, gv11b_acr,
+//! gv11b_gr}`; this module only adapts C register callbacks and maps errors.
+use core::{ffi::c_void, mem::size_of, slice};
+use nv_rs_abi::NvStatus;
+use nv_rs_core::{
+    gpu::{
+        gr_golden, gr_netlist,
+        gv11b_acr::{self, LsFalcon, LsFalconFw, PmuInstBlock, SysAperture, Wpr1},
+        gv11b_fb::{self, Gv11bFbSysmem},
+        gv11b_fw, gv11b_gr, registers,
+    },
+    mmu::{bar2, ramin::Aperture},
+};
 
+const EIO: i32 = -5;
+const EBUSY: i32 = -16;
 const EINVAL: i32 = -22;
+const ENOSPC: i32 = -28;
+const EOPNOTSUPP: i32 = -95;
+const ETIMEDOUT: i32 = -110;
+
+/// nvgpu `NETLIST_REGIONID_{FECS,GPCCS}_UCODE_{DATA,INST}` (same ids as the GV100
+/// netlist consumed by `wpr_blob`).
+const NETLIST_FECS_UCODE_DATA: u32 = 0;
+const NETLIST_FECS_UCODE_INST: u32 = 1;
+const NETLIST_GPCCS_UCODE_DATA: u32 = 2;
+const NETLIST_GPCCS_UCODE_INST: u32 = 3;
+
+type RegReadFn = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
+type RegWriteFn = unsafe extern "C" fn(*mut c_void, u32, u32) -> i32;
+type DelayUsFn = unsafe extern "C" fn(u32);
+
+/// `struct nv_rs_gv11b_regio` (`platform_driver.h`): BAR0 accessors owned by C.
+#[repr(C)]
+pub struct Gv11bRegIo {
+    pub ctx: *mut c_void,
+    pub read32: Option<RegReadFn>,
+    pub write32: Option<RegWriteFn>,
+    pub delay_us: Option<DelayUsFn>,
+}
+
+/// `struct nv_rs_gv11b_fb_cfg`: sysmem pages owned by C for FB/MMU init.
+#[repr(C)]
+pub struct Gv11bFbCfg {
+    pub flush_dma: u64,
+    pub debug_wr_dma: u64,
+    pub debug_rd_dma: u64,
+    pub coherent: u8,
+}
+
+/// `struct nv_rs_gv11b_sec_state`: fuse/SCP security state and WPR1 bounds.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Gv11bSecState {
+    pub wpr1_start: u64,
+    pub wpr1_end: u64,
+    pub priv_sec_en: u8,
+    pub sec_debug_en: u8,
+    pub debug_mode: u8,
+    pub wpr1_valid: u8,
+}
+
+/// `struct nv_rs_gv11b_ls_fw`: LS falcon inputs for the non-WPR ACR blob.
+#[repr(C)]
+pub struct Gv11bLsFw {
+    pub fecs: *const u8,
+    pub fecs_len: usize,
+    pub fecs_sig: *const u8,
+    pub fecs_sig_len: usize,
+    pub gpccs: *const u8,
+    pub gpccs_len: usize,
+    pub gpccs_sig: *const u8,
+    pub gpccs_sig_len: usize,
+    pub netlist: *const u8,
+    pub netlist_len: usize,
+}
+
+/// `struct nv_rs_gv11b_acr_status`: post-halt PMU status registers.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Gv11bAcrStatus {
+    pub mailbox0: u32,
+    pub mailbox1: u32,
+    pub bar0_error: u32,
+    pub ecc_status: u32,
+}
+
+/// `struct nv_rs_gv11b_gr_state`: FECS ctx buffer sizes and ECC readback.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Gv11bGrState {
+    pub image_size: u32,
+    pub zcull_size: u32,
+    pub preempt_size: u32,
+    pub pm_size: u32,
+    pub ecc_status: [u32; gv11b_gr::GV11B_ECC_STATUS.len()],
+    pub fecs_ecc_corrected: u32,
+    pub fecs_ecc_uncorrected: u32,
+    pub ecc_enabled: u8,
+}
+
+// Lockstep with the `_Static_assert`s in `platform_driver.h`.
+const _: () = assert!(size_of::<Gv11bFbCfg>() == 32);
+const _: () = assert!(size_of::<Gv11bSecState>() == 24);
+const _: () = assert!(size_of::<Gv11bAcrStatus>() == 16);
+const _: () = assert!(gv11b_gr::GV11B_ECC_STATUS.len() == 8);
+const _: () = assert!(size_of::<Gv11bGrState>() == 60);
+
+/// Callback-backed register I/O; keeps the first callback error for errno mapping.
+struct CbIo {
+    ctx: *mut c_void,
+    read: RegReadFn,
+    write: RegWriteFn,
+    delay: Option<DelayUsFn>,
+    err: i32,
+}
+
+impl CbIo {
+    /// # Safety
+    /// `io` must be null or point to a valid `Gv11bRegIo` whose callbacks accept `ctx`.
+    unsafe fn from_ffi(io: *const Gv11bRegIo) -> Option<Self> {
+        if io.is_null() || !io.is_aligned() {
+            return None;
+        }
+        let io = unsafe { &*io };
+        Some(Self {
+            ctx: io.ctx,
+            read: io.read32?,
+            write: io.write32?,
+            delay: io.delay_us,
+            err: 0,
+        })
+    }
+
+    fn record(&mut self, rc: i32) {
+        if self.err == 0 {
+            self.err = if rc < 0 { rc } else { EIO };
+        }
+    }
+
+    /// The first callback errno, else `fallback`.
+    fn errno(&self, fallback: i32) -> i32 {
+        if self.err < 0 {
+            self.err
+        } else {
+            fallback
+        }
+    }
+}
+
+impl registers::RegisterIo for CbIo {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        let mut value = 0u32;
+        let rc = unsafe { (self.read)(self.ctx, offset, &mut value) };
+        if rc != 0 {
+            self.record(rc);
+            return Err(gr_golden::GENERIC);
+        }
+        Ok(value)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        let rc = unsafe { (self.write)(self.ctx, offset, value) };
+        if rc != 0 {
+            self.record(rc);
+            return Err(gr_golden::GENERIC);
+        }
+        Ok(())
+    }
+}
+
+impl gr_golden::Io for CbIo {
+    /// A failed read returns all-ones, which `gv11b_gr` treats as a PRI error.
+    fn read32(&mut self, offset: u32) -> u32 {
+        <Self as registers::RegisterIo>::read32(self, offset).unwrap_or(u32::MAX)
+    }
+
+    /// Failures are kept in `err` and checked after each `gv11b_gr` step.
+    fn write32(&mut self, offset: u32, value: u32) {
+        let _ = <Self as registers::RegisterIo>::write32(self, offset, value);
+    }
+
+    fn delay_us(&mut self, microseconds: u32) {
+        if let Some(delay) = self.delay {
+            unsafe { delay(microseconds) };
+        }
+    }
+}
+
+const fn sys_aperture(coherent: u8) -> Aperture {
+    if coherent != 0 {
+        Aperture::SystemCoherent
+    } else {
+        Aperture::SystemNoncoherent
+    }
+}
+
+fn fb_errno(err: gv11b_fb::Error, io: &CbIo) -> i32 {
+    match err {
+        gv11b_fb::Error::Timeout => ETIMEDOUT,
+        gv11b_fb::Error::Io(_) => io.errno(EIO),
+        gv11b_fb::Error::AddressRange
+        | gv11b_fb::Error::Alignment
+        | gv11b_fb::Error::VideoAperture => EINVAL,
+    }
+}
+
+fn acr_errno(err: gv11b_acr::Error, io: &CbIo) -> i32 {
+    match err {
+        gv11b_acr::Error::ScrubTimeout | gv11b_acr::Error::HaltTimeout => ETIMEDOUT,
+        // PMU reset not confirmed: the caller must keep the blob/instance block pinned.
+        gv11b_acr::Error::HaltTimeoutUnquiesced(_)
+        | gv11b_acr::Error::PostStartIoUnquiesced { .. } => EBUSY,
+        gv11b_acr::Error::Io(_) => io.errno(EIO),
+        gv11b_acr::Error::AcrFailed(_) => EIO,
+        gv11b_acr::Error::BufferTooSmall => ENOSPC,
+        gv11b_acr::Error::Fw(_)
+        | gv11b_acr::Error::Truncated
+        | gv11b_acr::Error::InvalidBounds
+        | gv11b_acr::Error::InvalidWpr
+        | gv11b_acr::Error::DmaOutOfRange
+        | gv11b_acr::Error::InvalidFalcons
+        | gv11b_acr::Error::ImemTooSmall
+        | gv11b_acr::Error::DmemTooSmall => EINVAL,
+    }
+}
+
+fn gr_errno(status: NvStatus, io: &CbIo) -> i32 {
+    io.errno(if status == gr_golden::TIMEOUT {
+        ETIMEDOUT
+    } else {
+        EIO
+    })
+}
 
 fn valid_opt_out<T>(out: *mut T) -> bool {
     out.is_null() || out.is_aligned()
@@ -16,6 +249,15 @@ unsafe fn byte_slice<'a>(bytes: *const u8, len: usize) -> Option<&'a [u8]> {
     Some(unsafe { slice::from_raw_parts(bytes, len) })
 }
 
+unsafe fn byte_slice_mut<'a>(bytes: *mut u8, len: usize) -> Option<&'a mut [u8]> {
+    if bytes.is_null() || len == 0 || len > isize::MAX as usize {
+        return None;
+    }
+    Some(unsafe { slice::from_raw_parts_mut(bytes, len) })
+}
+
+/// # Safety
+/// `bytes` must be readable for `len` bytes; each non-null out pointer must be writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gv11b_validate_acr(
     bytes: *const u8,
@@ -41,6 +283,8 @@ pub unsafe extern "C" fn nv_rs_gv11b_validate_acr(
     0
 }
 
+/// # Safety
+/// `bytes` must be readable for `len` bytes; each non-null out pointer must be writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gv11b_validate_falcon_desc(
     bytes: *const u8,
@@ -66,6 +310,8 @@ pub unsafe extern "C" fn nv_rs_gv11b_validate_falcon_desc(
     0
 }
 
+/// # Safety
+/// `bytes` must be readable for `len` bytes; each non-null out pointer must be writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gv11b_validate_pmu_desc(
     bytes: *const u8,
@@ -94,6 +340,8 @@ pub unsafe extern "C" fn nv_rs_gv11b_validate_pmu_desc(
     0
 }
 
+/// # Safety
+/// `bytes` must be readable for `len` bytes; each non-null out pointer must be writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gv11b_validate_netlist(
     bytes: *const u8,
@@ -115,6 +363,8 @@ pub unsafe extern "C" fn nv_rs_gv11b_validate_netlist(
     0
 }
 
+/// # Safety
+/// `out_reg` must be null or writable; null and misaligned pointers are rejected.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gv11b_encode_bar2_bind(inst_dma: u64, out_reg: *mut u32) -> i32 {
     if out_reg.is_null() || !out_reg.is_aligned() {
@@ -124,6 +374,330 @@ pub unsafe extern "C" fn nv_rs_gv11b_encode_bar2_bind(inst_dma: u64, out_reg: *m
         return EINVAL;
     };
     unsafe { out_reg.write(reg) };
+    0
+}
+
+/// FB bring-up: privring enumeration, fuse/SCP security state, sysmem FB/MMU init
+/// (`gv11b_fb::fb_init_sysmem`) and the firmware-carved WPR1 bounds.
+///
+/// An absent or malformed WPR1 is reported as `wpr1_valid == 0`, not as an error;
+/// The HS ACR step refuses to run without it.
+///
+/// # Safety
+/// `io`, `cfg` and `out` must be valid, aligned pointers for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gv11b_fb_bringup(
+    io: *const Gv11bRegIo,
+    cfg: *const Gv11bFbCfg,
+    out: *mut Gv11bSecState,
+) -> i32 {
+    if cfg.is_null() || !cfg.is_aligned() || out.is_null() || !out.is_aligned() {
+        return EINVAL;
+    }
+    let Some(mut io) = (unsafe { CbIo::from_ffi(io) }) else {
+        return EINVAL;
+    };
+    let cfg = unsafe { &*cfg };
+    if let Err(e) = gv11b_fb::privring_enumerate(&mut io, gv11b_fb::PRIVRING_POLLS) {
+        return fb_errno(e, &io);
+    }
+    let sec = match gv11b_acr::read_security_state(&mut io) {
+        Ok(sec) => sec,
+        Err(e) => return acr_errno(e, &io),
+    };
+    let fb = Gv11bFbSysmem {
+        flush_phys: cfg.flush_dma,
+        debug_wr_phys: cfg.debug_wr_dma,
+        debug_rd_phys: cfg.debug_rd_dma,
+        aperture: sys_aperture(cfg.coherent),
+        priv_sec_en: sec.priv_sec_en,
+    };
+    if let Err(e) = gv11b_fb::fb_init_sysmem(&mut io, &fb) {
+        return fb_errno(e, &io);
+    }
+    let wpr = match gv11b_acr::read_wpr1_bounds(&mut io) {
+        Ok(wpr) => Some(wpr),
+        Err(gv11b_acr::Error::InvalidWpr | gv11b_acr::Error::DmaOutOfRange) => None,
+        Err(e) => return acr_errno(e, &io),
+    };
+    unsafe {
+        out.write(Gv11bSecState {
+            wpr1_start: wpr.map_or(0, |w| w.start),
+            wpr1_end: wpr.map_or(0, |w| w.end),
+            priv_sec_en: u8::from(sec.priv_sec_en),
+            sec_debug_en: u8::from(sec.sec_debug_en),
+            debug_mode: u8::from(sec.debug_mode),
+            wpr1_valid: u8::from(wpr.is_some()),
+        })
+    };
+    0
+}
+
+/// Splits `fecs.bin`/`gpccs.bin` into its bootloader and pairs it with the
+/// netlist inst/data regions and the 108-byte LS signature.
+fn ls_falcon<'a>(
+    id: LsFalcon,
+    file: &'a [u8],
+    sig: &'a [u8],
+    net: &gr_netlist::Netlist<'a>,
+    inst_id: u32,
+    data_id: u32,
+) -> Option<LsFalconFw<'a>> {
+    let desc = gv11b_fw::parse_falcon_desc(file).ok()?;
+    Some(LsFalconFw {
+        id,
+        desc,
+        bootloader: desc.bootloader(file)?,
+        inst: net.get(inst_id)?.bytes,
+        data: net.get(data_id)?.bytes,
+        sig,
+    })
+}
+
+/// LS blob composition: lays out the non-WPR LS blob (`[GPCCS, FECS]`, nvgpu order) into
+/// caller-owned DMA memory with `gv11b_acr::compose_wpr_blob`.
+///
+/// Returns `-ENOSPC` when `out_cap` is too small for the composed blob.
+///
+/// # Safety
+/// `fw` must describe valid byte ranges; `out_blob` must be writable for `out_cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gv11b_compose_ls_blob(
+    fw: *const Gv11bLsFw,
+    wpr_start: u64,
+    wpr_end: u64,
+    out_blob: *mut u8,
+    out_cap: usize,
+    out_size: *mut u32,
+) -> i32 {
+    if fw.is_null() || !fw.is_aligned() || out_size.is_null() || !out_size.is_aligned() {
+        return EINVAL;
+    }
+    let fw = unsafe { &*fw };
+    let inputs = unsafe {
+        (
+            byte_slice(fw.fecs, fw.fecs_len),
+            byte_slice(fw.fecs_sig, fw.fecs_sig_len),
+            byte_slice(fw.gpccs, fw.gpccs_len),
+            byte_slice(fw.gpccs_sig, fw.gpccs_sig_len),
+            byte_slice(fw.netlist, fw.netlist_len),
+        )
+    };
+    let (Some(fecs), Some(fecs_sig), Some(gpccs), Some(gpccs_sig), Some(netlist)) = inputs else {
+        return EINVAL;
+    };
+    let Ok(net) = gv11b_fw::parse_netlist(netlist) else {
+        return EINVAL;
+    };
+    let falcons = [
+        ls_falcon(
+            LsFalcon::Gpccs,
+            gpccs,
+            gpccs_sig,
+            &net,
+            NETLIST_GPCCS_UCODE_INST,
+            NETLIST_GPCCS_UCODE_DATA,
+        ),
+        ls_falcon(
+            LsFalcon::Fecs,
+            fecs,
+            fecs_sig,
+            &net,
+            NETLIST_FECS_UCODE_INST,
+            NETLIST_FECS_UCODE_DATA,
+        ),
+    ];
+    let [Some(gpccs), Some(fecs)] = falcons else {
+        return EINVAL;
+    };
+    let Some(dst) = (unsafe { byte_slice_mut(out_blob, out_cap) }) else {
+        return EINVAL;
+    };
+    let wpr = Wpr1 {
+        start: wpr_start,
+        end: wpr_end,
+    };
+    match compose_blob(dst, &[gpccs, fecs], &wpr) {
+        Ok(size) => {
+            unsafe { out_size.write(size) };
+            0
+        }
+        Err(gv11b_acr::Error::BufferTooSmall) => ENOSPC,
+        Err(_) => EINVAL,
+    }
+}
+
+/// Kept out of line so fat LTO cannot merge `compose_wpr_blob`'s frame into the
+/// FFI wrapper's (the kernel object gate caps each frame at 1,024 bytes).
+#[inline(never)]
+fn compose_blob(
+    dst: &mut [u8],
+    falcons: &[LsFalconFw<'_>; 2],
+    wpr: &Wpr1,
+) -> Result<u32, gv11b_acr::Error> {
+    gv11b_acr::compose_wpr_blob(dst, falcons, wpr).map(|blob| blob.size)
+}
+
+/// Ensures `PGRAPH` is out of reset so the HS ACR can bootstrap FECS/GPCCS.
+fn enable_gr_engine(io: &mut CbIo) -> Result<(), NvStatus> {
+    use registers::RegisterIo;
+    let enable = io.read32(gr_golden::PMC_ENABLE)?;
+    if enable & gr_golden::PMC_ENABLE_GR == 0 {
+        io.write32(gr_golden::PMC_ENABLE, enable | gr_golden::PMC_ENABLE_GR)?;
+        // Read back so the enable has landed before the PMU starts.
+        io.read32(gr_golden::PMC_ENABLE)?;
+    }
+    Ok(())
+}
+
+/// HS ACR run: patches `flcn_acr_desc_v1` with the non-WPR blob, enables `PGRAPH`
+/// and boots the HS ACR on the PMU by PIO (`gv11b_acr::run_pmu_hs_acr`), picking
+/// the prod or dbg HS signature from the live SCP debug state.
+///
+/// `acr` is a writable copy of `acr_ucode_prod.bin`. `out` receives the post-halt
+/// status whenever the PMU halted (success or `-EIO`). Returns `-EOPNOTSUPP` when
+/// `priv_sec_en` is not fused (non-secure FECS load is not implemented) and
+/// `-EBUSY` when the PMU could not be confirmed in reset: the caller must then
+/// keep the blob and instance block pinned.
+///
+/// # Safety
+/// `io`/`out` must be valid; `acr` must be writable for `acr_len` bytes; the blob at
+/// `blob_dma` and the instance block at `inst_dma` must stay pinned and device-visible.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gv11b_acr_run_pmu(
+    io: *const Gv11bRegIo,
+    acr: *mut u8,
+    acr_len: usize,
+    inst_dma: u64,
+    blob_dma: u64,
+    blob_size: u32,
+    coherent: u8,
+    out: *mut Gv11bAcrStatus,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() || blob_size == 0 {
+        return EINVAL;
+    }
+    let Some(mut io) = (unsafe { CbIo::from_ffi(io) }) else {
+        return EINVAL;
+    };
+    let Some(delay) = io.delay else {
+        return EINVAL;
+    };
+    let Some(file) = (unsafe { byte_slice_mut(acr, acr_len) }) else {
+        return EINVAL;
+    };
+    let img = match gv11b_acr::parse_hs_acr_image(file) {
+        Ok(img) => img,
+        Err(e) => return acr_errno(e, &io),
+    };
+    let sec = match gv11b_acr::read_security_state(&mut io) {
+        Ok(sec) => sec,
+        Err(e) => return acr_errno(e, &io),
+    };
+    if !sec.needs_acr() {
+        return EOPNOTSUPP;
+    }
+    if let Err(e) = gv11b_acr::patch_acr_desc_v1(file, &img, blob_dma, blob_size) {
+        return acr_errno(e, &io);
+    }
+    if enable_gr_engine(&mut io).is_err() {
+        return io.errno(EIO);
+    }
+    let inst = PmuInstBlock {
+        phys: inst_dma,
+        aperture: if coherent != 0 {
+            SysAperture::SystemCoherent
+        } else {
+            SysAperture::SystemNoncoherent
+        },
+    };
+    let ret = gv11b_acr::run_pmu_hs_acr(
+        &mut io,
+        |us| unsafe { delay(us) },
+        file,
+        &img,
+        sec.image(),
+        &inst,
+    );
+    let status = match ret {
+        Ok(st) | Err(gv11b_acr::Error::AcrFailed(st)) => st,
+        Err(e) => return acr_errno(e, &io),
+    };
+    unsafe {
+        out.write(Gv11bAcrStatus {
+            mailbox0: status.mailbox0,
+            mailbox1: status.mailbox1,
+            bar0_error: status.bar0_error,
+            ecc_status: status.ecc_status,
+        })
+    };
+    if ret.is_ok() {
+        0
+    } else {
+        EIO
+    }
+}
+
+/// GR bring-up: GV11B GR register deltas, FECS/GPCCS start + ctxsw-ready handshake
+/// (context image/zcull/preempt/PM sizes), then ECC status and FECS ECC counts.
+///
+/// FECS/GPCCS must already have been bootstrapped by the HS ACR. When the
+/// `fuse_opt_ecc_en` fuse is set, returns `-EOPNOTSUPP` before touching GR: the
+/// SM ECC scrub task masks `gv11b_gr::scrub_gv11b_ecc_if_enabled` needs are not
+/// yet derived, and GR must not run on unscrubbed SM RAMs. `out.ecc_enabled` is
+/// written in that case.
+///
+/// # Safety
+/// `io` and `out` must be valid, aligned pointers for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gv11b_gr_bringup(
+    io: *const Gv11bRegIo,
+    out: *mut Gv11bGrState,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return EINVAL;
+    }
+    let Some(mut io) = (unsafe { CbIo::from_ffi(io) }) else {
+        return EINVAL;
+    };
+    if io.delay.is_none() {
+        return EINVAL;
+    }
+    let mut state = Gv11bGrState::default();
+    match gv11b_gr::gv11b_ecc_enabled(&mut io) {
+        Ok(false) => {}
+        Ok(true) => {
+            state.ecc_enabled = 1;
+            unsafe { out.write(state) };
+            return EOPNOTSUPP;
+        }
+        Err(st) => return gr_errno(st, &io),
+    }
+    let st = gv11b_gr::apply_gv11b_gr_deltas(&mut io);
+    if st != NvStatus::OK || io.err != 0 {
+        return gr_errno(st, &io);
+    }
+    let sizes = match gv11b_gr::start_fecs_gpccs_and_handshake(&mut io) {
+        Ok(sizes) if io.err == 0 => sizes,
+        Ok(_) => return io.errno(EIO),
+        Err(st) => return gr_errno(st, &io),
+    };
+    state.image_size = sizes.image;
+    state.zcull_size = sizes.zcull;
+    state.preempt_size = sizes.preempt;
+    state.pm_size = sizes.pm;
+    match gv11b_gr::read_gv11b_ecc_status(&mut io) {
+        Ok(words) => state.ecc_status = words,
+        Err(st) => return gr_errno(st, &io),
+    }
+    match gv11b_gr::read_gv11b_fecs_ecc_counts(&mut io) {
+        Ok(counts) => {
+            state.fecs_ecc_corrected = counts.corrected;
+            state.fecs_ecc_uncorrected = counts.uncorrected;
+        }
+        Err(st) => return gr_errno(st, &io),
+    }
+    unsafe { out.write(state) };
     0
 }
 
@@ -221,16 +795,475 @@ mod tests {
             assert_eq!(reg, 0xe008_0000);
             assert_eq!(nv_rs_gv11b_encode_bar2_bind(0, &mut reg), EINVAL);
             assert_eq!(nv_rs_gv11b_encode_bar2_bind(1u64 << 40, &mut reg), EINVAL);
-            assert_eq!(nv_rs_gv11b_encode_bar2_bind(0x8000_0000, ptr::null_mut()), EINVAL);
-            assert_eq!(nv_rs_gv11b_encode_bar2_bind(0x8000_0000, bad), EINVAL);
-            assert_eq!(nv_rs_gv11b_validate_acr(acr.as_ptr(), acr.len(), &mut off, bad), EINVAL);
             assert_eq!(
-                nv_rs_gv11b_validate_acr(acr.as_ptr(), (isize::MAX as usize) + 1, &mut off, &mut img_sz),
+                nv_rs_gv11b_encode_bar2_bind(0x8000_0000, ptr::null_mut()),
                 EINVAL
             );
-            assert_eq!(nv_rs_gv11b_validate_falcon_desc(fecs.as_ptr(), fecs.len(), bad, &mut entry), EINVAL);
-            assert_eq!(nv_rs_gv11b_validate_pmu_desc(desc.as_ptr(), desc.len(), 0x400, bad), EINVAL);
-            assert_eq!(nv_rs_gv11b_validate_netlist(net.as_ptr(), net.len(), bad), EINVAL);
+            assert_eq!(nv_rs_gv11b_encode_bar2_bind(0x8000_0000, bad), EINVAL);
+            assert_eq!(
+                nv_rs_gv11b_validate_acr(acr.as_ptr(), acr.len(), &mut off, bad),
+                EINVAL
+            );
+            assert_eq!(
+                nv_rs_gv11b_validate_acr(
+                    acr.as_ptr(),
+                    (isize::MAX as usize) + 1,
+                    &mut off,
+                    &mut img_sz
+                ),
+                EINVAL
+            );
+            assert_eq!(
+                nv_rs_gv11b_validate_falcon_desc(fecs.as_ptr(), fecs.len(), bad, &mut entry),
+                EINVAL
+            );
+            assert_eq!(
+                nv_rs_gv11b_validate_pmu_desc(desc.as_ptr(), desc.len(), 0x400, bad),
+                EINVAL
+            );
+            assert_eq!(
+                nv_rs_gv11b_validate_netlist(net.as_ptr(), net.len(), bad),
+                EINVAL
+            );
         }
+    }
+}
+
+#[cfg(test)]
+mod bringup_tests {
+    extern crate std;
+
+    use super::*;
+    use core::ptr;
+    use std::collections::BTreeMap;
+    use std::vec;
+    use std::vec::Vec;
+
+    const ENODEV: i32 = -19;
+    const PRIVRING_CMD: u32 = 0x12_004c;
+    const FB_NISO_FLUSH: u32 = 0x10_0c10;
+    const PMU_MAILBOX0: u32 = 0x10_a040;
+    const PMU_CPUCTL: u32 = 0x10_a100;
+    const PMU_HWCFG: u32 = 0x10_a108;
+    const PMU_ENGINE: u32 = 0x10_a3c0;
+    const CPUCTL_HALTED: u32 = 1 << 4;
+    const WPR1_START: u64 = 0xc980_0000;
+    const WPR1_END: u64 = 0xc9a0_0000;
+
+    #[derive(Default)]
+    struct FakeGpu {
+        regs: BTreeMap<u32, u32>,
+        writes: Vec<(u32, u32)>,
+        wpr_info: [u32; 4],
+        halt: bool,
+        mailbox0_after: u32,
+        drop_engine_reset: bool,
+        privring_stuck: bool,
+        fail_read: Option<u32>,
+        last_fecs_method: u32,
+    }
+
+    impl FakeGpu {
+        fn new() -> Self {
+            let mut g = Self {
+                halt: true,
+                ..Self::default()
+            };
+            g.regs.insert(gv11b_acr::FUSE_OPT_PRIV_SEC_EN, 1);
+            // 0x100 IMEM blocks (64 KiB), 0x40 DMEM blocks (16 KiB).
+            g.regs.insert(PMU_HWCFG, 0x100 | (0x40 << 9));
+            // `fb_mmu_wpr_info` lo/hi encodings for WPR1 = [WPR1_START, WPR1_END).
+            g.wpr_info[2] = (WPR1_START >> 8) as u32 | 2;
+            g.wpr_info[3] = ((WPR1_END - 0x2_0000) >> 8) as u32 | 3;
+            g
+        }
+
+        fn read(&mut self, off: u32) -> Option<u32> {
+            if self.fail_read == Some(off) {
+                return None;
+            }
+            let stored = self.regs.get(&off).copied().unwrap_or(0);
+            Some(match off {
+                // The ring master clears its command once enumeration finishes.
+                PRIVRING_CMD if !self.privring_stuck => 0,
+                PMU_CPUCTL if self.halt => CPUCTL_HALTED,
+                PMU_MAILBOX0 => self.mailbox0_after,
+                PMU_ENGINE if self.drop_engine_reset => stored & !1,
+                gv11b_acr::FB_MMU_WPR_INFO => self.wpr_info[(stored & 3) as usize],
+                gr_golden::FECS_MAILBOX0 => match self.last_fecs_method {
+                    gv11b_gr::FECS_METHOD_IMAGE_SIZE => 0x1_2000,
+                    gv11b_gr::FECS_METHOD_ZCULL_SIZE => 0x400,
+                    gv11b_gr::FECS_METHOD_PREEMPT_SIZE => 0x8_0000,
+                    gv11b_gr::FECS_METHOD_PM_SIZE => 0x2000,
+                    _ => gv11b_gr::MAILBOX_PASS,
+                },
+                _ => stored,
+            })
+        }
+
+        fn write(&mut self, off: u32, value: u32) {
+            self.writes.push((off, value));
+            if off == gr_golden::FECS_METHOD_PUSH {
+                self.last_fecs_method = value;
+            }
+            self.regs.insert(off, value);
+        }
+
+        fn wrote(&self, off: u32) -> Vec<u32> {
+            self.writes
+                .iter()
+                .filter(|(r, _)| *r == off)
+                .map(|(_, v)| *v)
+                .collect()
+        }
+    }
+
+    unsafe extern "C" fn fake_read(ctx: *mut c_void, off: u32, out: *mut u32) -> i32 {
+        let gpu = unsafe { &mut *ctx.cast::<FakeGpu>() };
+        match gpu.read(off) {
+            Some(v) => {
+                unsafe { out.write(v) };
+                0
+            }
+            None => ENODEV,
+        }
+    }
+
+    unsafe extern "C" fn fake_write(ctx: *mut c_void, off: u32, value: u32) -> i32 {
+        unsafe { &mut *ctx.cast::<FakeGpu>() }.write(off, value);
+        0
+    }
+
+    unsafe extern "C" fn fake_delay(_us: u32) {}
+
+    fn regio(gpu: &mut FakeGpu) -> Gv11bRegIo {
+        Gv11bRegIo {
+            ctx: ptr::from_mut(gpu).cast(),
+            read32: Some(fake_read),
+            write32: Some(fake_write),
+            delay_us: Some(fake_delay),
+        }
+    }
+
+    fn put(buf: &mut [u8], off: usize, value: u32) {
+        buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_words(buf: &mut [u8], off: usize, words: &[u32]) {
+        for (i, w) in words.iter().enumerate() {
+            put(buf, off + i * 4, *w);
+        }
+    }
+
+    /// Same header layout as `gv11b_acr_tests::acr_file` (L4T `acr_ucode_prod.bin`).
+    fn acr_file() -> Vec<u8> {
+        let mut f = vec![0u8; 24832];
+        put_words(&mut f, 0, &[0x10de, 1, 0x6100, 0x100, 0x200, 0x5f00]);
+        put_words(
+            &mut f,
+            0x100,
+            &[0x120, 0x10, 0x130, 0x10, 0x140, 0x144, 0x148, 0x24],
+        );
+        put(&mut f, 0x140, 0x3d00);
+        put(&mut f, 0x144, 0);
+        put_words(
+            &mut f,
+            0x148,
+            &[0, 0x100, 0x2c00, 0x1200, 1, 0x100, 0x2b00, 0x100, 0],
+        );
+        f
+    }
+
+    const FB_CFG: Gv11bFbCfg = Gv11bFbCfg {
+        flush_dma: 0x1_0000_1000,
+        debug_wr_dma: 0x1_0000_2000,
+        debug_rd_dma: 0x1_0000_3000,
+        coherent: 1,
+    };
+
+    #[test]
+    fn fb_bringup_reports_security_and_wpr1() {
+        let mut gpu = FakeGpu::new();
+        let io = regio(&mut gpu);
+        let mut sec = Gv11bSecState::default();
+        assert_eq!(unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec) }, 0);
+        assert_eq!(
+            sec,
+            Gv11bSecState {
+                wpr1_start: WPR1_START,
+                wpr1_end: WPR1_END,
+                priv_sec_en: 1,
+                sec_debug_en: 0,
+                debug_mode: 0,
+                wpr1_valid: 1,
+            }
+        );
+        assert_eq!(gpu.wrote(PRIVRING_CMD), [4]);
+        assert_eq!(gpu.wrote(FB_NISO_FLUSH), [(FB_CFG.flush_dma >> 8) as u32]);
+
+        // Unprogrammed WPR1 is reported, not fatal.
+        let mut gpu = FakeGpu::new();
+        gpu.wpr_info = [0, 0, 2, 3];
+        let io = regio(&mut gpu);
+        assert_eq!(unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec) }, 0);
+        assert_eq!((sec.wpr1_valid, sec.wpr1_start, sec.wpr1_end), (0, 0, 0));
+    }
+
+    #[test]
+    fn fb_bringup_propagates_callback_errno_and_rejects_bad_args() {
+        let mut gpu = FakeGpu::new();
+        gpu.fail_read = Some(gv11b_acr::FUSE_OPT_PRIV_SEC_EN);
+        let io = regio(&mut gpu);
+        let mut sec = Gv11bSecState::default();
+        assert_eq!(
+            unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec) },
+            ENODEV
+        );
+
+        let mut gpu = FakeGpu::new();
+        gpu.privring_stuck = true;
+        let io = regio(&mut gpu);
+        assert_eq!(
+            unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec) },
+            ETIMEDOUT
+        );
+
+        let mut gpu = FakeGpu::new();
+        let mut io = regio(&mut gpu);
+        let bad_cfg = Gv11bFbCfg {
+            flush_dma: 0x80,
+            ..FB_CFG
+        };
+        assert_eq!(
+            unsafe { nv_rs_gv11b_fb_bringup(&io, &bad_cfg, &mut sec) },
+            EINVAL
+        );
+        assert_eq!(
+            unsafe { nv_rs_gv11b_fb_bringup(&io, ptr::null(), &mut sec) },
+            EINVAL
+        );
+        assert_eq!(
+            unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, ptr::null_mut()) },
+            EINVAL
+        );
+        io.write32 = None;
+        assert_eq!(
+            unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec) },
+            EINVAL
+        );
+        assert_eq!(
+            unsafe { nv_rs_gv11b_fb_bringup(ptr::null(), &FB_CFG, &mut sec) },
+            EINVAL
+        );
+    }
+
+    #[test]
+    fn acr_run_pmu_boots_and_maps_failures() {
+        let blob_dma = 0x1_2340_0000u64;
+        let inst_dma = 0x1_2345_0000u64;
+        let mut status = Gv11bAcrStatus::default();
+        let run = |gpu: &mut FakeGpu, status: &mut Gv11bAcrStatus| {
+            let io = regio(gpu);
+            let mut file = acr_file();
+            unsafe {
+                nv_rs_gv11b_acr_run_pmu(
+                    &io,
+                    file.as_mut_ptr(),
+                    file.len(),
+                    inst_dma,
+                    blob_dma,
+                    0x2_4000,
+                    1,
+                    status,
+                )
+            }
+        };
+
+        let mut gpu = FakeGpu::new();
+        assert_eq!(run(&mut gpu, &mut status), 0);
+        assert_eq!(status, Gv11bAcrStatus::default());
+        assert_eq!(
+            gpu.wrote(gr_golden::PMC_ENABLE),
+            [gr_golden::PMC_ENABLE_GR],
+            "PGRAPH enabled before the PMU boots"
+        );
+        assert_eq!(gpu.wrote(PMU_MAILBOX0), [gv11b_acr::ACR_MAILBOX0_SENTINEL]);
+
+        let mut gpu = FakeGpu::new();
+        gpu.regs
+            .insert(gr_golden::PMC_ENABLE, gr_golden::PMC_ENABLE_GR);
+        assert_eq!(run(&mut gpu, &mut status), 0);
+        assert!(gpu.wrote(gr_golden::PMC_ENABLE).is_empty());
+
+        let mut gpu = FakeGpu::new();
+        gpu.mailbox0_after = 0x12;
+        assert_eq!(run(&mut gpu, &mut status), EIO);
+        assert_eq!(status.mailbox0, 0x12);
+
+        let mut gpu = FakeGpu::new();
+        gpu.regs.insert(gv11b_acr::FUSE_OPT_PRIV_SEC_EN, 0);
+        assert_eq!(run(&mut gpu, &mut status), EOPNOTSUPP);
+        assert!(
+            gpu.wrote(PMU_ENGINE).is_empty(),
+            "PMU untouched without priv_sec"
+        );
+
+        let mut gpu = FakeGpu::new();
+        gpu.halt = false;
+        assert_eq!(run(&mut gpu, &mut status), ETIMEDOUT);
+
+        let mut gpu = FakeGpu::new();
+        gpu.halt = false;
+        gpu.drop_engine_reset = true;
+        assert_eq!(
+            run(&mut gpu, &mut status),
+            EBUSY,
+            "unquiesced PMU keeps DMA pinned"
+        );
+
+        let mut gpu = FakeGpu::new();
+        let io = regio(&mut gpu);
+        let mut file = acr_file();
+        let (p, n) = (file.as_mut_ptr(), file.len());
+        unsafe {
+            assert_eq!(
+                nv_rs_gv11b_acr_run_pmu(&io, p, n, inst_dma, blob_dma, 0, 1, &mut status),
+                EINVAL
+            );
+            assert_eq!(
+                nv_rs_gv11b_acr_run_pmu(&io, p, n, inst_dma + 0x800, blob_dma, 1, 1, &mut status),
+                EINVAL
+            );
+            assert_eq!(
+                nv_rs_gv11b_acr_run_pmu(&io, p, 16, inst_dma, blob_dma, 1, 1, &mut status),
+                EINVAL
+            );
+            let no_delay = Gv11bRegIo {
+                delay_us: None,
+                ..regio(&mut gpu)
+            };
+            assert_eq!(
+                nv_rs_gv11b_acr_run_pmu(&no_delay, p, n, inst_dma, blob_dma, 1, 1, &mut status),
+                EINVAL
+            );
+        }
+    }
+
+    #[test]
+    fn gr_bringup_handshakes_and_refuses_unscrubbed_ecc() {
+        let mut gpu = FakeGpu::new();
+        let io = regio(&mut gpu);
+        let mut state = Gv11bGrState::default();
+        assert_eq!(unsafe { nv_rs_gv11b_gr_bringup(&io, &mut state) }, 0);
+        assert_eq!(
+            (
+                state.image_size,
+                state.zcull_size,
+                state.preempt_size,
+                state.pm_size
+            ),
+            (0x1_2000, 0x400, 0x8_0000, 0x2000)
+        );
+        assert_eq!(state.ecc_enabled, 0);
+        assert_eq!(
+            gpu.wrote(gv11b_gr::FECS_HOST_INT_ENABLE),
+            [gv11b_gr::FECS_HOST_INT_ENABLE_VALUE]
+        );
+        assert_eq!(
+            gpu.wrote(gv11b_gr::FECS_CPUCTL_ALIAS),
+            [gv11b_gr::CPUCTL_STARTCPU]
+        );
+
+        let mut gpu = FakeGpu::new();
+        gpu.regs.insert(gv11b_gr::FUSE_OPT_ECC_EN, 1);
+        let io = regio(&mut gpu);
+        let mut state = Gv11bGrState::default();
+        assert_eq!(
+            unsafe { nv_rs_gv11b_gr_bringup(&io, &mut state) },
+            EOPNOTSUPP
+        );
+        assert_eq!(state.ecc_enabled, 1);
+        assert!(
+            gpu.writes.is_empty(),
+            "GR untouched when ECC scrub is required"
+        );
+
+        let mut gpu = FakeGpu::new();
+        gpu.fail_read = Some(gv11b_gr::FUSE_OPT_ECC_EN);
+        let io = regio(&mut gpu);
+        assert_eq!(unsafe { nv_rs_gv11b_gr_bringup(&io, &mut state) }, ENODEV);
+
+        let mut gpu = FakeGpu::new();
+        let io = Gv11bRegIo {
+            delay_us: None,
+            ..regio(&mut gpu)
+        };
+        assert_eq!(unsafe { nv_rs_gv11b_gr_bringup(&io, &mut state) }, EINVAL);
+        assert_eq!(
+            unsafe { nv_rs_gv11b_gr_bringup(&io, ptr::null_mut()) },
+            EINVAL
+        );
+    }
+
+    #[test]
+    fn compose_ls_blob_orders_gpccs_then_fecs() {
+        let mut fecs = [0u8; gv11b_fw::FALCON_CTXSW_DESC_FILE_BYTES];
+        let mut gpccs = [0u8; gv11b_fw::FALCON_CTXSW_DESC_FILE_BYTES];
+        put_words(&mut fecs, 0, &[0, 0x100, 0x7e00, 0x7e00]);
+        put_words(&mut gpccs, 0, &[0, 0x100, 0x3400, 0x3400]);
+        let sig = [0u8; gv11b_acr::TEGRA_LS_SIG_BYTES];
+        // Header (8) + 4 entries (48) = 56; regions 0..3 = FECS data/inst, GPCCS data/inst.
+        let mut net = [0u8; 128];
+        put(&mut net, 4, 4);
+        for (i, (size, off)) in [(16u32, 56u32), (20, 72), (16, 92), (12, 108)]
+            .into_iter()
+            .enumerate()
+        {
+            put_words(&mut net, 8 + i * 12, &[i as u32, size, off]);
+        }
+        let mut fw = Gv11bLsFw {
+            fecs: fecs.as_ptr(),
+            fecs_len: fecs.len(),
+            fecs_sig: sig.as_ptr(),
+            fecs_sig_len: sig.len(),
+            gpccs: gpccs.as_ptr(),
+            gpccs_len: gpccs.len(),
+            gpccs_sig: sig.as_ptr(),
+            gpccs_sig_len: sig.len(),
+            netlist: net.as_ptr(),
+            netlist_len: net.len(),
+        };
+        let mut blob = vec![0u8; 0x8000];
+        let mut size = 0u32;
+        let compose = |fw: &Gv11bLsFw, blob: &mut [u8], size: &mut u32, wpr_end: u64| unsafe {
+            nv_rs_gv11b_compose_ls_blob(
+                fw,
+                WPR1_START,
+                wpr_end,
+                blob.as_mut_ptr(),
+                blob.len(),
+                size,
+            )
+        };
+        assert_eq!(compose(&fw, &mut blob, &mut size, WPR1_END), 0);
+        assert!(size as usize <= blob.len() && size > 0);
+        let word = |off: usize| u32::from_le_bytes(blob[off..off + 4].try_into().unwrap());
+        assert_eq!(word(0), LsFalcon::Gpccs as u32);
+        assert_eq!(word(gv11b_acr::WPR_HEADER_V1_BYTES), LsFalcon::Fecs as u32);
+        assert_eq!(
+            word(2 * gv11b_acr::WPR_HEADER_V1_BYTES),
+            gv11b_acr::WPR_HEADER_V1_TERMINATOR
+        );
+
+        let mut small = vec![0u8; 0x100];
+        assert_eq!(compose(&fw, &mut small, &mut size, WPR1_END), ENOSPC);
+        assert_eq!(compose(&fw, &mut blob, &mut size, WPR1_START), EINVAL);
+        fw.netlist_len = 8;
+        assert_eq!(compose(&fw, &mut blob, &mut size, WPR1_END), EINVAL);
+        fw.netlist_len = net.len();
+        fw.fecs_sig_len = 64;
+        assert_eq!(compose(&fw, &mut blob, &mut size, WPR1_END), EINVAL);
+        fw.fecs_sig = ptr::null();
+        assert_eq!(compose(&fw, &mut blob, &mut size, WPR1_END), EINVAL);
     }
 }

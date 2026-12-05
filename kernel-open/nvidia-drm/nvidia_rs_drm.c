@@ -2997,6 +2997,17 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 
 	nv_dev->gpu_id = gpu_id;
 	nv_dev->render_only = tegra_gv11b && (gpu_id == NV_RS_DRM_PLAT_GPU_ID);
+	/*
+	 * The render-only policy is enforced here, not in nvidia_rs_modeset.
+	 * The render-only slot still needs a kms_dev for the GEM memory and
+	 * semaphore-surface ops. Every display op (KMS objects, commit, vblank,
+	 * connectors, EDID, CRC, permissions, fbdev, firmware-fb handoff) is
+	 * gated on nv_rs_drm_kms_enabled(), which is false for this slot. The
+	 * platform gpu_id is not in the modeset GPU registry, so kms_open_device()
+	 * returns a detached device with no RM display session and no display
+	 * MMIO mapping. That leaves nvidia_rs_modeset with no display state to
+	 * restrict, and its ops ABI stays unchanged.
+	 */
 	ret = nv_kms.open_device(gpu_id, &nv_dev->kms_dev);
 	if (ret)
 		goto err_free;

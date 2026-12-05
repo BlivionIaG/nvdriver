@@ -725,8 +725,12 @@ static int nv_rs_platform_unbind_bar2(struct nv_rs_platform_gpu *g)
     val = readl((const volatile char __iomem *)g->bar0 + NV_RS_PBUS_BAR2_BLOCK_OFF);
     writel(val & ~NV_RS_PBUS_BAR2_BLOCK_MODE_BIT,
            (volatile char __iomem *)g->bar0 + NV_RS_PBUS_BAR2_BLOCK_OFF);
-    (void)readl((const volatile char __iomem *)g->bar0 + NV_RS_PBUS_BAR2_BLOCK_OFF);
     err = nv_rs_platform_wait_bar2_bind_raw(g);
+    /* BAR2_BLOCK_MODE is read/write: like the bind readback, require physical mode before releasing DMA. */
+    if (err == 0 &&
+        (readl((const volatile char __iomem *)g->bar0 + NV_RS_PBUS_BAR2_BLOCK_OFF) &
+         NV_RS_PBUS_BAR2_BLOCK_MODE_BIT) != 0U)
+        err = -EIO;
     g->bar2_bound = false;
     if (err == 0)
         g->bar2_hw_written = false;

@@ -224,13 +224,14 @@ static void test_platform_io_vma_revocation(void)
 
 static const u32 *nv_rs_mock_bar2_addr;
 static u32 nv_rs_mock_bar2_read_mask = 0xffffffffU;
+static u32 nv_rs_mock_bar2_read_set;
 static const struct device *nv_rs_mock_pm_guard_dev;
 static u32 nv_rs_mock_test_readl(const volatile void *addr, u32 raw)
 {
     if (nv_rs_mock_pm_guard_dev)
         assert(nv_rs_mock_pm_guard_dev->pm_enabled);
     if (addr == (const volatile void *)nv_rs_mock_bar2_addr)
-        return raw & nv_rs_mock_bar2_read_mask;
+        return (raw & nv_rs_mock_bar2_read_mask) | nv_rs_mock_bar2_read_set;
     return raw;
 }
 
@@ -584,6 +585,22 @@ int main(void) {
         assert(nv_rs_mock_fw_held == NV_RS_GV11B_FW_COUNT);
         assert(nv_rs_mock_hwmon_registered == 1 && nv_rs_mock_rmapi_registered == 1);
         assert(nv_rs_mock_irqs[0].active && nv_rs_mock_irqs[1].active);
+
+        /* An unbind whose BAR2_BLOCK readback still reports virtual mode keeps DMA ownership. */
+        {
+            int frees_before = pdev.dev.mock_inst_frees;
+
+            nv_rs_mock_bar2_addr = &bar0[NV_RS_PBUS_BAR2_BLOCK_OFF / 4];
+            nv_rs_mock_bar2_read_set = NV_RS_PBUS_BAR2_BLOCK_MODE_BIT;
+            nv_rs_mock_readl_hook = nv_rs_mock_test_readl;
+            assert(nv_rs_platform_unbind_bar2(g) == -EIO);
+            assert(!g->bar2_bound && g->bar2_hw_written);
+            nv_rs_platform_free_inst_block(g);
+            assert(pdev.dev.mock_inst_frees == frees_before && g->inst_cpu == inst_page);
+            nv_rs_mock_readl_hook = NULL;
+            nv_rs_mock_bar2_read_set = 0U;
+            nv_rs_mock_bar2_addr = NULL;
+        }
         nv_rs_platform_remove(&pdev);
         assert(!nv_rs_mock_gpu_in_use && nv_rs_mock_fw_held == 0 && nv_rs_mock_hwmon_registered == 0);
         assert(nv_rs_mock_rmapi_registered == 0 && !nv_rs_mock_irqs[0].active);

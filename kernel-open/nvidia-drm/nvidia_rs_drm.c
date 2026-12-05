@@ -494,6 +494,14 @@ static bool nv_rs_drm_kms_enabled(const struct nv_rs_drm_device *nv_dev)
 					   (nv_dev && nv_dev->render_only) ? 1 : 0) != 0;
 }
 
+/* True when GEM memory, PRIME, and SEMSURF ioctls are enabled on this slot
+ * (full KMS slots and opt-in render-only GV11B platform slots). */
+static bool nv_rs_drm_render_enabled(const struct nv_rs_drm_device *nv_dev)
+{
+	return nv_dev && nv_dev->kms_dev &&
+	       (nv_rs_drm_kms_enabled(nv_dev) || nv_dev->render_only);
+}
+
 static inline struct nv_rs_gem_object *to_nv_gem(struct drm_gem_object *obj)
 {
 	return container_of(obj, struct nv_rs_gem_object, base);
@@ -1150,7 +1158,7 @@ static int nv_rs_ioctl_get_dev_info(struct drm_device *dev, void *data,
 	p->gpu_id = nv_dev->gpu_id;
 	p->mig_device = 0;
 	p->primary_index = (u32)dev->primary->index;
-	if (nv_rs_drm_kms_enabled(nv_dev) && nv_dev->kms_dev) {
+	if (nv_rs_drm_render_enabled(nv_dev)) {
 		p->supports_alloc = 1;
 		p->generic_page_kind = nv_dev->caps.generic_page_kind;
 		p->page_kind_generation = nv_dev->caps.page_kind_generation;
@@ -1210,7 +1218,7 @@ static int nv_rs_ioctl_dmabuf_supported(struct drm_device *dev, void *data,
 	(void)file_priv;
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
-	ret = (nv_rs_drm_kms_enabled(nv_dev) && nv_dev->kms_dev) ? 0 : -EINVAL;
+	ret = nv_rs_drm_render_enabled(nv_dev) ? 0 : -EINVAL;
 	drm_dev_exit(idx);
 	return ret;
 }
@@ -1225,7 +1233,7 @@ static int nv_rs_ioctl_fence_supported(struct drm_device *dev, void *data,
 	(void)file_priv;
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
-	ret = (nv_rs_drm_kms_enabled(nv_dev) && nv_dev->kms_dev) ? 0 : -EINVAL;
+	ret = nv_rs_drm_render_enabled(nv_dev) ? 0 : -EINVAL;
 	drm_dev_exit(idx);
 	return ret;
 }
@@ -1243,17 +1251,17 @@ static int nv_rs_ioctl_gem_alloc_nvkms_memory(struct drm_device *dev, void *data
 	struct drm_nvidia_gem_alloc_nvkms_memory_params *p = data;
 	struct nv_rs_gem_object *nv_gem;
 	u64 aligned_size = 0;
-	bool slot_kms;
+	bool slot_render;
 	int idx, ret;
 
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
-	slot_kms = nv_rs_drm_kms_enabled(nv_dev);
-	if (!slot_kms || !nv_dev->kms_dev) {
+	slot_render = nv_rs_drm_render_enabled(nv_dev);
+	if (!slot_render) {
 		ret = -EOPNOTSUPP;
 		goto out_exit;
 	}
-	ret = nv_rs_drm_validate_gem_alloc_nvkms(slot_kms ? 1 : 0, p->__pad0, p->__pad1,
+	ret = nv_rs_drm_validate_gem_alloc_nvkms(slot_render ? 1 : 0, p->__pad0, p->__pad1,
 						 p->memory_size, PAGE_SIZE, &aligned_size);
 	if (ret)
 		goto out_exit;
@@ -1286,7 +1294,7 @@ static int nv_rs_ioctl_gem_import_nvkms_memory(struct drm_device *dev, void *dat
 
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
-	if (!nv_rs_drm_kms_enabled(nv_dev) || !nv_dev->kms_dev || p->mem_size == 0) {
+	if (!nv_rs_drm_render_enabled(nv_dev) || p->mem_size == 0) {
 		ret = -EINVAL;
 		goto out_exit;
 	}
@@ -1645,7 +1653,7 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
-	if (!nv_rs_drm_kms_enabled(nv_dev) || !nv_dev->kms_dev) {
+	if (!nv_rs_drm_render_enabled(nv_dev)) {
 		ret = -EOPNOTSUPP;
 		goto out_exit;
 	}
@@ -1805,7 +1813,7 @@ static int nv_rs_ioctl_semsurf_fence_ctx_create(struct drm_device *dev,
 
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
-	if (!nv_rs_drm_kms_enabled(nv_dev) || !nv_dev->kms_dev) {
+	if (!nv_rs_drm_render_enabled(nv_dev)) {
 		ret = -EOPNOTSUPP;
 		goto out_exit;
 	}
@@ -2998,15 +3006,14 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	nv_dev->gpu_id = gpu_id;
 	nv_dev->render_only = tegra_gv11b && (gpu_id == NV_RS_DRM_PLAT_GPU_ID);
 	/*
-	 * The render-only policy is enforced here, not in nvidia_rs_modeset.
-	 * The render-only slot still needs a kms_dev for the GEM memory and
-	 * semaphore-surface ops. Every display op (KMS objects, commit, vblank,
-	 * connectors, EDID, CRC, permissions, fbdev, firmware-fb handoff) is
-	 * gated on nv_rs_drm_kms_enabled(), which is false for this slot. The
-	 * platform gpu_id is not in the modeset GPU registry, so kms_open_device()
-	 * returns a detached device with no RM display session and no display
-	 * MMIO mapping. That leaves nvidia_rs_modeset with no display state to
-	 * restrict, and its ops ABI stays unchanged.
+	 * Render-only slots keep KMS/display disabled in nvidia_rs_drm (all
+	 * display ioctls, modeset registration, vblanks, CRC, permissions, fbdev,
+	 * and firmware-fb handoff are gated on nv_rs_drm_kms_enabled()), while
+	 * keeping kms_dev open for GEM memory and semaphore-surface operations.
+	 * On Tegra194 GV11B (arch 0x150..=0x15f), nv_rs_modeset_query_gpu_caps()
+	 * reports display_present = 0 (max_heads = 0), so kms_open_device() skips
+	 * kms_init_rm_display_session() and keeps num_heads = 0 without
+	 * changing the cross-module open_device ABI.
 	 */
 	ret = nv_kms.open_device(gpu_id, &nv_dev->kms_dev);
 	if (ret)

@@ -953,7 +953,8 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		if (rc == 0) {
 			if (nv_rs_modeset_open_gpu(gpu_id, NULL) == 0) {
 				dev->rm_open = true;
-				kms_init_rm_display_session(dev);
+				if (dev->caps.display_present)
+					kms_init_rm_display_session(dev);
 			}
 		} else {
 			/* Fallback defaults for non-registered / synthetic PCI device. */
@@ -978,7 +979,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		dev->caps.sector_layout = 1;
 	}
 
-	if (dev->num_heads == 0) {
+	if (dev->caps.display_present && dev->num_heads == 0) {
 		dev->num_heads = dev->caps.max_heads;
 		if (dev->num_heads == 0 || dev->num_heads > NV_RS_KMS_MAX_HEADS)
 			dev->num_heads = 1;

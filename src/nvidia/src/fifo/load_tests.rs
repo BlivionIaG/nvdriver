@@ -595,7 +595,7 @@ fn at_init_is_a_framebuffer_descriptor() {
 #[test]
 fn submit_rejects_unsupported_descriptor_before_acquiring_lpwr() {
     let mut model = Model::new();
-    model.policy = Some((0, 0, true));
+    model.policy = Some((4, 0, true));
     let mut buffers = Buffers::at_init_in([0x1000, 0x2000], 0, 0);
     buffers.entries = 1;
     let mut owners = vec![Some(Owner {

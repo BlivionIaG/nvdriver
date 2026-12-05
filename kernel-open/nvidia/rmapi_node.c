@@ -523,11 +523,9 @@ struct nv_rs_rmapi_gpu_node {
     struct pci_dev *pdev;
     u32 gpu_id;
     u32 boot0;
-    u32 boot0;
     u8 dma_bits;
     u16 device_id;
     u32 irq;
-    u8 dma_bits;
     bool is_platform;
     atomic_t runtime_start_users;
     atomic_t idle_pstate_mode;
@@ -4436,10 +4434,10 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->pdev = pdev;
         node->gpu_id = gpu_id;
         node->boot0 = desc->boot0;
-        node->dma_bits = nv_rs_uvm_dma_bits_for_boot0(desc->boot0);
+        node->dma_bits = desc->dma_bits ? desc->dma_bits
+                                        : nv_rs_uvm_dma_bits_for_boot0(desc->boot0);
         node->device_id = desc->device;
         node->irq = desc->irq;
-        node->dma_bits = desc->dma_bits;
         node->is_platform = desc->dev && !pdev;
         atomic_set(&node->idle_pstate_mode, 0);
         atomic64_set(&node->idle_pstate_transitions, 0);

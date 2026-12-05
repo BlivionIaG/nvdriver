@@ -126,7 +126,7 @@ static int nv_rs_rmapi_plat_io_mmap_setup(struct file *file, struct vm_area_stru
 #ifdef __KERNEL__
 static inline struct file *nv_rs_plat_io_try_get_file(struct file *file)
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+#if defined(NV_RS_HAVE_FILE_REF) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
     return file_ref_get(&file->f_ref) ? file : NULL;
 #else
     return atomic_long_inc_not_zero(&file->f_count) ? file : NULL;

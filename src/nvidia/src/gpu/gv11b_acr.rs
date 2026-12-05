@@ -716,7 +716,7 @@ fn poll<R: RegisterIo, D: FnMut(u32)>(
     mask: u32,
     want: u32,
     polls: u32,
-) -> Result<bool, Error> {
+) -> Result<bool, NvStatus> {
     for _ in 0..polls {
         if io.read32(reg)? & mask == want {
             return Ok(true);
@@ -748,8 +748,10 @@ fn assert_pmu_reset<R: RegisterIo>(io: &mut R) -> Result<(), QuiesceFailure> {
 /// `gv11b_pmu_engine_reset`: pulse `0x10a3c0` bit 0, then wait for IMEM/DMEM scrub.
 fn reset_pmu<R: RegisterIo, D: FnMut(u32)>(io: &mut R, delay: &mut D) -> Result<(), Error> {
     modify(io, PMU_ENGINE, ENGINE_RESET, ENGINE_RESET)?;
+    let _ = io.read32(PMU_ENGINE)?;
     delay(RESET_HOLD_US);
     modify(io, PMU_ENGINE, ENGINE_RESET, 0)?;
+    let _ = io.read32(PMU_ENGINE)?;
     if !poll(io, delay, PMU_DMACTL, DMACTL_SCRUBBING, 0, SCRUB_POLLS)? {
         return Err(Error::ScrubTimeout);
     }
@@ -934,22 +936,24 @@ pub fn run_pmu_hs_acr<R: RegisterIo, D: FnMut(u32)>(
                 Err(reset) => Err(Error::HaltTimeoutUnquiesced(reset)),
             };
         }
-        Err(Error::Io(cause)) => {
+        Err(cause) => {
             return match assert_pmu_reset(io) {
                 Ok(()) => Err(Error::Io(cause)),
                 Err(reset) => Err(Error::PostStartIoUnquiesced { cause, reset }),
             };
         }
-        Err(err) => {
-            let _ = assert_pmu_reset(io);
-            return Err(err);
-        }
     }
+    let read_post_halt = |io: &mut R, reg: u32| -> Result<u32, Error> {
+        io.read32(reg).map_err(|cause| match assert_pmu_reset(io) {
+            Ok(()) => Error::Io(cause),
+            Err(reset) => Error::PostStartIoUnquiesced { cause, reset },
+        })
+    };
     let status = AcrStatus {
-        mailbox0: io.read32(PMU_MAILBOX0)?,
-        mailbox1: io.read32(PMU_MAILBOX1)?,
-        bar0_error: io.read32(PMU_BAR0_ERROR_STATUS)?,
-        ecc_status: io.read32(PMU_ECC_STATUS)?,
+        mailbox0: read_post_halt(io, PMU_MAILBOX0)?,
+        mailbox1: read_post_halt(io, PMU_MAILBOX1)?,
+        bar0_error: read_post_halt(io, PMU_BAR0_ERROR_STATUS)?,
+        ecc_status: read_post_halt(io, PMU_ECC_STATUS)?,
     };
     if status.bar0_error != 0 {
         let _ = io.write32(PMU_BAR0_ERROR_STATUS, status.bar0_error);

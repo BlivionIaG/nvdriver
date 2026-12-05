@@ -64,6 +64,7 @@ fn acr_file() -> Vec<u8> {
 #[derive(Default)]
 struct Mock {
     regs: BTreeMap<u32, u32>,
+    reads: Vec<u32>,
     writes: Vec<(u32, u32)>,
     halt: bool,
     scrub_stuck: bool,
@@ -103,6 +104,7 @@ impl Mock {
 
 impl RegisterIo for Mock {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.reads.push(offset);
         if let Some((r, st)) = self.fail_read_on {
             if r == offset {
                 return Err(st);
@@ -761,6 +763,32 @@ fn gv11b_run_pmu_hs_acr_failures() {
         Err(Error::PostStartIoUnquiesced {
             cause: TEST_ERR_TIMEOUT,
             reset: QuiesceFailure::Io(TEST_ERR_TIMEOUT),
+        })
+    );
+
+    // reset_pmu flushes both PMU_ENGINE writes with readbacks before delay and scrub poll.
+    let mut m = Mock::pmu(0);
+    reset_pmu(&mut m, &mut |_| {}).unwrap();
+    assert_eq!(
+        m.reads,
+        [PMU_ENGINE, PMU_ENGINE, PMU_ENGINE, PMU_ENGINE, PMU_DMACTL]
+    );
+    assert_eq!(m.writes_to(PMU_ENGINE), [ENGINE_RESET, 0]);
+
+    // Post-halt status-read I/O error asserts reset before reporting Io / PostStartIoUnquiesced.
+    let mut m = Mock::pmu(0);
+    m.fail_read_on = Some((PMU_MAILBOX0, TEST_ERR_TIMEOUT));
+    assert_eq!(run(&mut m, &NCOH_INST).0, Err(Error::Io(TEST_ERR_TIMEOUT)));
+    assert_eq!(m.writes_to(PMU_ENGINE), [ENGINE_RESET, 0, ENGINE_RESET]);
+
+    let mut m = Mock::pmu(0);
+    m.fail_read_on = Some((PMU_ECC_STATUS, TEST_ERR_TIMEOUT));
+    m.drop_engine_reset_bit = true;
+    assert_eq!(
+        run(&mut m, &NCOH_INST).0,
+        Err(Error::PostStartIoUnquiesced {
+            cause: TEST_ERR_TIMEOUT,
+            reset: QuiesceFailure::ResetNotAsserted(0),
         })
     );
 

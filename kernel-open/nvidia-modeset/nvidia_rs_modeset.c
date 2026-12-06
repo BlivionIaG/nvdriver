@@ -1800,7 +1800,10 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 							kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_ctx);
 						}
 					}
-					if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU) {
+					/* A bound ContextDma is only needed for Volta–Ada scanout;
+					 * keep the allocation on GPUs without a display session. */
+					if (!ctx_ok && dev->rm_disp_ready &&
+					    dev->caps.window_channel_class < 0xc97eU) {
 						kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_mem);
 						kfree(entry);
 						return NULL;
@@ -1879,7 +1882,10 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 						}
 					}
 				}
-				if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU) {
+				/* A bound ContextDma is only needed for Volta–Ada scanout;
+				 * keep the allocation on GPUs without a display session. */
+				if (!ctx_ok && dev->rm_disp_ready &&
+				    dev->caps.window_channel_class < 0xc97eU) {
 					if (entry->mem.rm_mem_handle)
 						kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
 							    entry->mem.rm_mem_handle);

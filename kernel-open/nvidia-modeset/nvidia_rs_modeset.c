@@ -50,6 +50,7 @@ extern void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
 extern int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out_caps);
+extern int nv_rs_drm_fd_memory_errno(u8 has_rm_client, u8 render_only_soc);
 extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
 					       u32 head_or_dpy_mask,
 					       u32 rg_line_num,
@@ -1172,6 +1173,18 @@ static bool kms_is_render_only_soc(const struct nv_rs_kms_device *dev)
 	       (dev->caps.arch_family >= 0x150U && dev->caps.arch_family <= 0x15fU);
 }
 
+/* NVKMS FD import (0x3d06) and export (0x3d05) bind through the RM root
+ * client. The render-only SoC slot is not in the modeset GPU registry, so
+ * kms_open_device() leaves it without one; reject FD operations there instead
+ * of failing import with -ENOMEM and reporting an unbound export as success. */
+static int kms_check_fd_memory(struct nv_rs_kms_device *dev)
+{
+	if (!dev)
+		return -EINVAL;
+	return nv_rs_drm_fd_memory_errno(dev->h_client != 0 ? 1 : 0,
+					 kms_is_render_only_soc(dev) ? 1 : 0);
+}
+
 static struct nv_rs_kms_device *kms_dev_get(struct nv_rs_kms_device *dev)
 {
 	if (!dev)
@@ -2117,9 +2130,13 @@ static int kms_export_memory_fd(struct nv_rs_kms_device *dev,
 	u32 type_rm = 1U;
 	u32 h_dev = NV_KMS_H_DEVICE;
 	u32 st;
+	int rc;
 
 	if (!dev || !mem)
 		return -EINVAL;
+	rc = kms_check_fd_memory(dev);
+	if (rc)
+		return rc;
 	if (!dev->h_client)
 		return 0; /* Synthetic/guest mode without RM client. */
 	if (!mem->rm_mem_handle)
@@ -3387,6 +3404,7 @@ int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops)
 	out_ops->alloc_memory            = kms_alloc_memory;
 	out_ops->import_memory           = kms_import_memory;
 	out_ops->import_memory_fd        = kms_import_memory_fd;
+	out_ops->check_fd_memory         = kms_check_fd_memory;
 	out_ops->export_memory           = kms_export_memory;
 	out_ops->export_memory_fd        = kms_export_memory_fd;
 	out_ops->export_dmabuf_sgt_fd    = kms_export_dmabuf_sgt_fd;

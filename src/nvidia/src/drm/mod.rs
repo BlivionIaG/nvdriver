@@ -37,6 +37,19 @@ pub const fn effective_modeset(
     requested_modeset && !tegra_gv11b && !render_only
 }
 
+/// Errno gate for NVKMS FD memory import/export, which bind through the RM root client.
+///
+/// A render-only SoC slot without an RM client rejects them with `EOPNOTSUPP` (import would
+/// otherwise fail as `ENOMEM` and export would report success with nothing bound). Devices
+/// with an RM client, and synthetic fallback devices that never have one, return 0.
+pub const fn fd_memory_errno(has_rm_client: bool, render_only_soc: bool) -> i32 {
+    if render_only_soc && !has_rm_client {
+        EOPNOTSUPP
+    } else {
+        0
+    }
+}
+
 /// Standard 4 KiB page size used for userspace GEM alignment checks.
 pub const PAGE_SIZE: u64 = 4096;
 
@@ -612,5 +625,13 @@ mod tests {
         assert!(!effective_modeset(true, true, true));
         assert!(!effective_modeset(false, false, false));
         assert!(!effective_modeset(false, false, true));
+    }
+
+    #[test]
+    fn fd_memory_rejected_only_on_render_only_slot_without_rm_client() {
+        assert_eq!(fd_memory_errno(false, true), EOPNOTSUPP);
+        assert_eq!(fd_memory_errno(true, true), 0);
+        assert_eq!(fd_memory_errno(true, false), 0);
+        assert_eq!(fd_memory_errno(false, false), 0);
     }
 }

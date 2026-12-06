@@ -2537,6 +2537,12 @@ pub extern "C" fn nv_rs_drm_effective_modeset(
     ))
 }
 
+/// FFI entry point for `nvidia_rs_modeset.ko`: errno gate for NVKMS FD memory import/export.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_fd_memory_errno(has_rm_client: u8, render_only_soc: u8) -> i32 {
+    nv_rs_core::drm::fd_memory_errno(has_rm_client != 0, render_only_soc != 0)
+}
+
 // =========================================================================
 // Stage 2 Standalone NVKMS Stateful Backend FFI Exports
 // (All mutations serialized under `nv_rs_modeset_owner_lock` in C.)

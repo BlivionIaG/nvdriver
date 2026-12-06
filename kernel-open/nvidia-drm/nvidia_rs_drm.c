@@ -1324,6 +1324,9 @@ static int nv_rs_ioctl_gem_import_nvkms_memory(struct drm_device *dev, void *dat
 		u32 export_fd = 0;
 
 		by_fd = true;
+		ret = nv_kms.check_fd_memory(nv_dev->kms_dev);
+		if (ret)
+			goto out_exit;
 		if (copy_from_user(raw, (void __user *)(uintptr_t)p->nvkms_params_ptr,
 				   sizeof(raw))) {
 			ret = -EFAULT;
@@ -1714,6 +1717,9 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 			ret = -EOPNOTSUPP;
 			goto out_exit;
 		}
+		ret = nv_kms.check_fd_memory(nv_dev->kms_dev);
+		if (ret)
+			goto out_exit;
 		if (copy_from_user(raw,
 				   (void __user *)(uintptr_t)p->import_mem_nvkms_params_ptr,
 				   sizeof(raw))) {
@@ -3157,10 +3163,12 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	 * display ioctls, modeset registration, vblanks, CRC, permissions, fbdev,
 	 * and firmware-fb handoff are gated on nv_rs_drm_kms_enabled()), while
 	 * keeping kms_dev open for GEM memory and semaphore-surface operations.
-	 * On Tegra194 GV11B (arch 0x150..=0x15f), nv_rs_modeset_query_gpu_caps()
-	 * reports display_present = 0 (max_heads = 0), so kms_open_device() skips
-	 * kms_init_rm_display_session() and keeps num_heads = 0 without
-	 * changing the cross-module open_device ABI.
+	 * The render-only slot (gpu_id 0xffff0000) is registered here, not by the
+	 * modeset GPU registry, so nv_rs_modeset_query_gpu_caps() fails and
+	 * kms_open_device() uses fallback caps without an RM client;
+	 * kms_is_render_only_soc() keeps num_heads = 0, and check_fd_memory()
+	 * rejects NVKMS FD import/export with -EOPNOTSUPP while no RM client is
+	 * bound.
 	 */
 	ret = nv_kms.open_device(gpu_id, &nv_dev->kms_dev);
 	if (ret)

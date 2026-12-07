@@ -302,7 +302,8 @@ static void test_cold_bringup(struct platform_device *pdev, struct clk *c_gpu,
     assert(nv_rs_mock_bringup.fb_calls == 1 && nv_rs_mock_bringup.compose_calls == 1);
     assert(nv_rs_mock_bringup.acr_calls == 1 && nv_rs_mock_bringup.gr_calls == 1);
     /* regio callbacks route through the locked BAR0 accessors and the delay helper. */
-    assert(nv_rs_mock_bringup.regio_ok && bar0[NV_RS_MOCK_PROBE_REG / 4] == 0x5a5a0001U);
+    assert(nv_rs_mock_bringup.fb_regio_ok && nv_rs_mock_bringup.acr_regio_ok &&
+           nv_rs_mock_bringup.gr_regio_ok && bar0[NV_RS_MOCK_PROBE_REG / 4] == 0x5a5a0001U);
     assert(nv_rs_mock_delay_us > 0);
     assert(nv_rs_mock_bringup.fb_cfg.flush_dma == pdev->dev.mock_dma[1].dma);
     assert(nv_rs_mock_bringup.fb_cfg.debug_wr_dma == pdev->dev.mock_dma[2].dma);
@@ -335,6 +336,8 @@ static void test_cold_bringup(struct platform_device *pdev, struct clk *c_gpu,
     tegra_gv11b_bringup = 4U;
     assert(nv_rs_platform_probe(pdev) == 0);
     assert(nv_rs_mock_bringup.fb_cfg.coherent == 0U && nv_rs_mock_bringup.acr_coherent == 0U);
+    assert(nv_rs_mock_bringup.fb_regio_ok && nv_rs_mock_bringup.acr_regio_ok &&
+           !nv_rs_mock_bringup.gr_regio_ok);
     assert(nv_rs_mock_bringup.gr_calls == 0);
     nv_rs_platform_remove(pdev);
     bringup_assert_rolled_back(pdev, c_gpu, rst, 0);
@@ -567,6 +570,7 @@ int main(void) {
         static u8 gpccs_buf[528];
         static u8 net_buf[24];
         static u8 inst_page[4096];
+        static u8 cold_inst_page[NV_RS_GV11B_INST_BLOCK_BYTES];
         static struct firmware fw_objs[NV_RS_GV11B_FW_COUNT];
         u64 inst_dma = 0;
         u32 bar2_reg = 0;
@@ -732,7 +736,7 @@ int main(void) {
         assert(nv_rs_mock_hwmon_registered == 0);
         assert(nv_rs_mock_fw_held == 0);
         assert(!nv_rs_mock_irqs[0].active && !nv_rs_mock_irqs[1].active);
-        assert(pdev.dev.mock_dma_allocs == pdev.dev.mock_dma_frees);
+        assert(pdev.dev.mock_inst_allocs == pdev.dev.mock_inst_frees);
 
         /* tegra_gv11b_bringup=1 loads FW + allocs inst block + registers IRQs without binding BAR2. */
         bar0[NV_RS_PBUS_BAR2_BLOCK_OFF / 4] = 0U;
@@ -929,10 +933,11 @@ int main(void) {
             tegra_gv11b_bringup = 0U;
         }
 
-        /* Cold bring-up cases run on the DMA slot pool; slot 0 is the BAR2 instance block. */
+        /* Cold bring-up cases run on the DMA slot pool; slot 0 is the BAR2 instance block,
+         * kept distinct from inst_page which the preceding retained case leaves pinned. */
         pdev.dev.mock_inst_cpu = NULL;
         pdev.dev.mock_dma[0] = (struct nv_rs_mock_dma_slot){
-            .cpu = inst_page, .dma = 0x123450000ULL, .cap = sizeof(inst_page) };
+            .cpu = cold_inst_page, .dma = 0x123460000ULL, .cap = sizeof(cold_inst_page) };
         test_cold_bringup(&pdev, &c_gpu, &rst, fw_objs, bar0);
     }
 

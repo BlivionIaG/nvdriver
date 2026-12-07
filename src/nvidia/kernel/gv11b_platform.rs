@@ -31,6 +31,10 @@ const NETLIST_FECS_UCODE_INST: u32 = 1;
 const NETLIST_GPCCS_UCODE_DATA: u32 = 2;
 const NETLIST_GPCCS_UCODE_INST: u32 = 3;
 
+/// `NV_PPRIV_MASTER_RING_START_RESULTS` (`dev_pri_ringmaster.h`): bit 0 = `_CONNECTIVITY_PASS`.
+const PRI_RINGMASTER_START_RESULTS: u32 = 0x0012_0050;
+const PRI_RINGMASTER_START_RESULTS_CONNECTIVITY_PASS: u32 = 0x1;
+
 type RegReadFn = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
 type RegWriteFn = unsafe extern "C" fn(*mut c_void, u32, u32) -> i32;
 type DelayUsFn = unsafe extern "C" fn(u32);
@@ -400,6 +404,15 @@ pub unsafe extern "C" fn nv_rs_gv11b_fb_bringup(
     let cfg = unsafe { &*cfg };
     if let Err(e) = gv11b_fb::privring_enumerate(&mut io, gv11b_fb::PRIVRING_POLLS) {
         return fb_errno(e, &io);
+    }
+    let Ok(start_results) = registers::RegisterIo::read32(&mut io, PRI_RINGMASTER_START_RESULTS)
+    else {
+        return io.errno(EIO);
+    };
+    if start_results & PRI_RINGMASTER_START_RESULTS_CONNECTIVITY_PASS
+        != PRI_RINGMASTER_START_RESULTS_CONNECTIVITY_PASS
+    {
+        return EIO;
     }
     let sec = match gv11b_acr::read_security_state(&mut io) {
         Ok(sec) => sec,
@@ -846,6 +859,7 @@ mod bringup_tests {
     const PMU_CPUCTL: u32 = 0x10_a100;
     const PMU_HWCFG: u32 = 0x10_a108;
     const PMU_ENGINE: u32 = 0x10_a3c0;
+    const CPUCTL_STARTCPU: u32 = 1 << 1;
     const CPUCTL_HALTED: u32 = 1 << 4;
     const WPR1_START: u64 = 0xc980_0000;
     const WPR1_END: u64 = 0xc9a0_0000;
@@ -853,9 +867,11 @@ mod bringup_tests {
     #[derive(Default)]
     struct FakeGpu {
         regs: BTreeMap<u32, u32>,
+        reads: Vec<u32>,
         writes: Vec<(u32, u32)>,
         wpr_info: [u32; 4],
         halt: bool,
+        pmu_started: bool,
         mailbox0_after: u32,
         drop_engine_reset: bool,
         privring_stuck: bool,
@@ -869,6 +885,10 @@ mod bringup_tests {
                 halt: true,
                 ..Self::default()
             };
+            g.regs.insert(
+                PRI_RINGMASTER_START_RESULTS,
+                PRI_RINGMASTER_START_RESULTS_CONNECTIVITY_PASS,
+            );
             g.regs.insert(gv11b_acr::FUSE_OPT_PRIV_SEC_EN, 1);
             // 0x100 IMEM blocks (64 KiB), 0x40 DMEM blocks (16 KiB).
             g.regs.insert(PMU_HWCFG, 0x100 | (0x40 << 9));
@@ -879,6 +899,7 @@ mod bringup_tests {
         }
 
         fn read(&mut self, off: u32) -> Option<u32> {
+            self.reads.push(off);
             if self.fail_read == Some(off) {
                 return None;
             }
@@ -886,7 +907,7 @@ mod bringup_tests {
             Some(match off {
                 // The ring master clears its command once enumeration finishes.
                 PRIVRING_CMD if !self.privring_stuck => 0,
-                PMU_CPUCTL if self.halt => CPUCTL_HALTED,
+                PMU_CPUCTL if self.halt && self.pmu_started => CPUCTL_HALTED,
                 PMU_MAILBOX0 => self.mailbox0_after,
                 PMU_ENGINE if self.drop_engine_reset => stored & !1,
                 gv11b_acr::FB_MMU_WPR_INFO => self.wpr_info[(stored & 3) as usize],
@@ -903,6 +924,9 @@ mod bringup_tests {
 
         fn write(&mut self, off: u32, value: u32) {
             self.writes.push((off, value));
+            if off == PMU_CPUCTL && (value & CPUCTL_STARTCPU) != 0 {
+                self.pmu_started = true;
+            }
             if off == gr_golden::FECS_METHOD_PUSH {
                 self.last_fecs_method = value;
             }
@@ -1010,6 +1034,38 @@ mod bringup_tests {
     }
 
     #[test]
+    fn fb_bringup_rejects_privring_connectivity_failure() {
+        for start_results in [0u32, 0x2] {
+            let mut gpu = FakeGpu::new();
+            gpu.regs.insert(PRI_RINGMASTER_START_RESULTS, start_results);
+            let io = regio(&mut gpu);
+            let mut sec = Gv11bSecState::default();
+            assert_eq!(
+                unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec) },
+                EIO
+            );
+            assert!(
+                !gpu.reads.contains(&gv11b_acr::FUSE_OPT_PRIV_SEC_EN),
+                "security state must not be read when privring connectivity fails"
+            );
+            assert_eq!(
+                gpu.writes,
+                [(PRIVRING_CMD, 4)],
+                "fb_init_sysmem must not run when privring connectivity fails"
+            );
+        }
+
+        let mut gpu = FakeGpu::new();
+        gpu.fail_read = Some(PRI_RINGMASTER_START_RESULTS);
+        let io = regio(&mut gpu);
+        let mut sec = Gv11bSecState::default();
+        assert_eq!(
+            unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec) },
+            ENODEV
+        );
+    }
+
+    #[test]
     fn fb_bringup_propagates_callback_errno_and_rejects_bad_args() {
         let mut gpu = FakeGpu::new();
         gpu.fail_read = Some(gv11b_acr::FUSE_OPT_PRIV_SEC_EN);
@@ -1086,6 +1142,20 @@ mod bringup_tests {
             gpu.wrote(gr_golden::PMC_ENABLE),
             [gr_golden::PMC_ENABLE_GR],
             "PGRAPH enabled before the PMU boots"
+        );
+        let pgraph_pos = gpu
+            .writes
+            .iter()
+            .position(|&(r, v)| r == gr_golden::PMC_ENABLE && v == gr_golden::PMC_ENABLE_GR)
+            .expect("PGRAPH enable write recorded");
+        let pmu_start_pos = gpu
+            .writes
+            .iter()
+            .position(|&(r, v)| r == PMU_CPUCTL && (v & CPUCTL_STARTCPU) != 0)
+            .expect("PMU start write recorded");
+        assert!(
+            pgraph_pos < pmu_start_pos,
+            "PGRAPH enable must precede PMU start"
         );
         assert_eq!(gpu.wrote(PMU_MAILBOX0), [gv11b_acr::ACR_MAILBOX0_SENTINEL]);
 

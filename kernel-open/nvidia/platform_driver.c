@@ -429,7 +429,7 @@ static int nv_rs_gv11b_encode_bar2_bind(u64 dma_addr, u32 *out_reg)
 struct nv_rs_mock_bringup {
     int fb_calls, compose_calls, acr_calls, gr_calls;
     int fb_rc, compose_rc, acr_rc, gr_rc;
-    bool regio_ok;
+    bool fb_regio_ok, acr_regio_ok, gr_regio_ok;
     struct nv_rs_gv11b_fb_cfg fb_cfg;
     struct nv_rs_gv11b_sec_state sec;
     struct nv_rs_gv11b_ls_fw ls;
@@ -461,7 +461,7 @@ static int nv_rs_gv11b_fb_bringup(const struct nv_rs_gv11b_regio *io,
     nv_rs_mock_bringup.fb_calls++;
     if (!cfg || !out)
         return -EINVAL;
-    nv_rs_mock_bringup.regio_ok = nv_rs_mock_regio_roundtrip(io);
+    nv_rs_mock_bringup.fb_regio_ok = nv_rs_mock_regio_roundtrip(io);
     nv_rs_mock_bringup.fb_cfg = *cfg;
     if (nv_rs_mock_bringup.fb_rc < 0)
         return nv_rs_mock_bringup.fb_rc;
@@ -493,7 +493,7 @@ static int nv_rs_gv11b_acr_run_pmu(const struct nv_rs_gv11b_regio *io, u8 *acr, 
     nv_rs_mock_bringup.acr_calls++;
     if (!out || !acr)
         return -EINVAL;
-    nv_rs_mock_bringup.regio_ok = nv_rs_mock_regio_roundtrip(io);
+    nv_rs_mock_bringup.acr_regio_ok = nv_rs_mock_regio_roundtrip(io);
     nv_rs_mock_bringup.acr_copy_ok = fw && acr != fw->data && acr_len == fw->size &&
                                    memcmp(acr, fw->data, acr_len) == 0;
     nv_rs_mock_bringup.acr_inst_dma = inst_dma;
@@ -509,7 +509,7 @@ static int nv_rs_gv11b_gr_bringup(const struct nv_rs_gv11b_regio *io, struct nv_
     nv_rs_mock_bringup.gr_calls++;
     if (!out)
         return -EINVAL;
-    nv_rs_mock_bringup.regio_ok = nv_rs_mock_regio_roundtrip(io);
+    nv_rs_mock_bringup.gr_regio_ok = nv_rs_mock_regio_roundtrip(io);
     if (nv_rs_mock_bringup.gr_rc == 0 || nv_rs_mock_bringup.gr_rc == -EOPNOTSUPP)
         *out = nv_rs_mock_bringup.gr_state;
     return nv_rs_mock_bringup.gr_rc;

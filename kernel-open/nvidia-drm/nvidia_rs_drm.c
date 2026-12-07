@@ -1865,6 +1865,11 @@ static int nv_rs_ioctl_semsurf_fence_ctx_create(struct drm_device *dev,
 			u64 size;
 		} imp;
 
+		if (nv_kms.check_fd_memory) {
+			ret = nv_kms.check_fd_memory(nv_dev->kms_dev);
+			if (ret)
+				goto out_exit;
+		}
 		if (copy_from_user(&imp, (void __user *)(uintptr_t)p->nvkms_params_ptr,
 				   sizeof(imp))) {
 			ret = -EFAULT;
@@ -3143,7 +3148,22 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
 		if (nv_dev->gpu_id == gpu_id) {
+			struct drm_device *drm_dev = NULL;
+
+			if (nv_dev->render_only && nv_dev->dev) {
+				drm_dev = nv_dev->dev;
+				drm_dev_get(drm_dev);
+			}
 			mutex_unlock(&nv_rs_drm_list_lock);
+			if (drm_dev) {
+				struct nv_rs_kms_gpu_caps caps;
+
+				if (nv_kms.get_gpu_caps(nv_dev->kms_dev, &caps) == 0)
+					nv_dev->caps = caps;
+				mutex_unlock(&nv_rs_drm_reg_lock);
+				drm_dev_put(drm_dev);
+				return 0;
+			}
 			mutex_unlock(&nv_rs_drm_reg_lock);
 			return 0;
 		}
@@ -3163,12 +3183,11 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	 * display ioctls, modeset registration, vblanks, CRC, permissions, fbdev,
 	 * and firmware-fb handoff are gated on nv_rs_drm_kms_enabled()), while
 	 * keeping kms_dev open for GEM memory and semaphore-surface operations.
-	 * The render-only slot (gpu_id 0xffff0000) is registered here, not by the
-	 * modeset GPU registry, so nv_rs_modeset_query_gpu_caps() fails and
-	 * kms_open_device() uses fallback caps without an RM client;
-	 * kms_is_render_only_soc() keeps num_heads = 0, and check_fd_memory()
-	 * rejects NVKMS FD import/export with -EOPNOTSUPP while no RM client is
-	 * bound.
+	 * The platform_driver registers NV_RS_DRM_PLAT_GPU_ID in the modeset
+	 * registry via nv_rs_rmapi_node_gpu_add_desc(). If nvidia_rs_drm
+	 * initializes before a deferred platform probe completes, the slot
+	 * starts detached (-EOPNOTSUPP on NVKMS FD/semsurf import) until the
+	 * subsequent gpu_probe attaches its RM client.
 	 */
 	ret = nv_kms.open_device(gpu_id, &nv_dev->kms_dev);
 	if (ret)

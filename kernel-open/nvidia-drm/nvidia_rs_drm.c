@@ -1868,6 +1868,13 @@ static int nv_rs_ioctl_semsurf_fence_ctx_create(struct drm_device *dev,
 			u64 size;
 		} imp;
 
+		/* Render-only SoC slots do not wire imported RM semaphore backing
+		 * or completion notifications into semsurf wait values yet; reject
+		 * RM import while keeping local semsurf_create() available. */
+		if (nv_dev->render_only) {
+			ret = -EOPNOTSUPP;
+			goto out_exit;
+		}
 		if (nv_kms.check_fd_memory) {
 			ret = nv_kms.check_fd_memory(nv_dev->kms_dev);
 			if (ret)
@@ -3193,7 +3200,8 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	 * The platform_driver registers NV_RS_DRM_PLAT_GPU_ID in the modeset
 	 * registry via nv_rs_rmapi_node_gpu_add_desc(). If nvidia_rs_drm
 	 * initializes before a deferred platform probe completes, the slot
-	 * starts detached (-EOPNOTSUPP on NVKMS FD/semsurf import) until the
+	 * starts detached (-EOPNOTSUPP on NVKMS FD memory while detached; RM
+	 * semsurf import remains -EOPNOTSUPP on render_only) until the
 	 * subsequent gpu_probe attaches its RM client.
 	 */
 	ret = nv_kms.open_device(gpu_id, &nv_dev->kms_dev);
@@ -3425,7 +3433,7 @@ static int __init nv_rs_drm_init(void)
 	int ret;
 
 	nv_rs_drm_exiting = false;
-	ret = nv_rs_kms_get_ops(&nv_kms);
+	ret = nv_rs_kms_get_ops(&nv_kms, sizeof(nv_kms));
 	if (ret)
 		return ret;
 

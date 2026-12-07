@@ -1300,24 +1300,24 @@ static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *dev,
 }
 
 /* Caller must hold nv_rs_kms_open_lock (and NOT nv_rs_kms_lock) with dev->refcount > 0. */
-static void kms_try_attach_rm_locked(struct nv_rs_kms_device *dev)
+static int kms_try_attach_rm_locked(struct nv_rs_kms_device *dev)
 {
 	struct nv_rs_kms_gpu_caps caps;
 	int rc;
 
 	if (!dev || dev->gpu_id == 0)
-		return;
+		return 0;
 
 	mutex_lock(&nv_rs_kms_lock);
 	if (!kms_is_render_only_soc(dev) || dev->rm_open || dev->h_client != 0) {
 		mutex_unlock(&nv_rs_kms_lock);
-		return;
+		return 0;
 	}
 	mutex_unlock(&nv_rs_kms_lock);
 
 	rc = nv_rs_modeset_query_gpu_caps(dev->gpu_id, &caps);
 	if (rc != 0)
-		return;
+		return 0;
 
 	mutex_lock(&nv_rs_kms_lock);
 	dev->caps = caps;
@@ -1327,7 +1327,7 @@ static void kms_try_attach_rm_locked(struct nv_rs_kms_device *dev)
 	if (rc != 0) {
 		pr_warn("nvidia_rs_modeset: deferred open_gpu failed for gpu_id=0x%x: %d\n",
 			dev->gpu_id, rc);
-		return;
+		return 0;
 	}
 
 	dev->rm_open = true;
@@ -1337,8 +1337,12 @@ static void kms_try_attach_rm_locked(struct nv_rs_kms_device *dev)
 			dev->gpu_id, rc);
 		nv_rs_modeset_close_gpu(dev->gpu_id, NULL);
 		dev->rm_open = false;
+		return rc;
 	}
+	return 0;
 }
+
+static void kms_close_device(struct nv_rs_kms_device *dev);
 
 static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 {
@@ -1360,8 +1364,14 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 
 			existing->refcount++;
 			mutex_unlock(&nv_rs_kms_lock);
-			if (retry_attach)
-				kms_try_attach_rm_locked(existing);
+			if (retry_attach) {
+				rc = kms_try_attach_rm_locked(existing);
+				if (rc != 0) {
+					mutex_unlock(&nv_rs_kms_open_lock);
+					kms_close_device(existing);
+					return rc;
+				}
+			}
 			mutex_unlock(&nv_rs_kms_open_lock);
 			*out_dev = existing;
 			return 0;
@@ -1415,9 +1425,12 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				dev->caps.max_heads = 2;
 				dev->caps.max_sors = 4;
 				dev->caps.max_windows = 4;
+				dev->caps.generic_page_kind = 0x06;
+				dev->caps.page_kind_generation = 2;
+			} else {
+				dev->caps.generic_page_kind = 0xfe;
+				dev->caps.page_kind_generation = 0;
 			}
-			dev->caps.generic_page_kind = 0x06;
-			dev->caps.page_kind_generation = 2;
 			dev->caps.sector_layout = 1;
 		}
 	} else {
@@ -1615,7 +1628,7 @@ static void kms_attach_deferred_rm_session(u32 gpu_id)
 		return;
 	}
 
-	kms_try_attach_rm_locked(dev);
+	(void)kms_try_attach_rm_locked(dev);
 	mutex_unlock(&nv_rs_kms_open_lock);
 
 	kms_close_device(dev);

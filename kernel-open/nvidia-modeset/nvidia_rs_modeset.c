@@ -1053,7 +1053,7 @@ static int kms_init_rm_session(struct nv_rs_kms_device *dev)
 	/* Root client (NV01_ROOT_CLIENT = 0x0000): capture RM-assigned client handle. */
 	st = kms_rm_alloc_root(&h_client);
 	if (st != 0 || h_client == 0)
-		return 0;
+		return -EIO;
 
 	/* Device (0x0080): bind to the exact device instance matching dev->gpu_id. */
 	memset(dev_params, 0, sizeof(dev_params));
@@ -1061,7 +1061,7 @@ static int kms_init_rm_session(struct nv_rs_kms_device *dev)
 	st = kms_rm_alloc(h_client, h_client, NV_KMS_H_DEVICE, 0x0080U, dev_params);
 	if (st != 0) {
 		kms_rm_free(h_client, 0, h_client);
-		return 0;
+		return -EIO;
 	}
 
 	/* Subdevice (0x2080). */
@@ -1069,7 +1069,7 @@ static int kms_init_rm_session(struct nv_rs_kms_device *dev)
 			  0x2080U, &sub_params);
 	if (st != 0) {
 		kms_rm_free(h_client, 0, h_client);
-		return 0;
+		return -EIO;
 	}
 
 	mutex_lock(&nv_rs_kms_lock);

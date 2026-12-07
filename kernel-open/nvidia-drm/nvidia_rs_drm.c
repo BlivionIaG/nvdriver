@@ -411,6 +411,7 @@ struct nv_rs_drm_device {
 	struct pci_dev *pdev;
 	struct platform_device *plat_dev;
 	struct nv_rs_kms_device *kms_dev;
+	spinlock_t caps_lock;
 	struct nv_rs_kms_gpu_caps caps;
 	u32 gpu_id;
 	u32 num_heads;
@@ -1176,9 +1177,11 @@ static int nv_rs_ioctl_get_dev_info(struct drm_device *dev, void *data,
 	p->primary_index = (u32)dev->primary->index;
 	if (nv_rs_drm_render_enabled(nv_dev)) {
 		p->supports_alloc = 1;
+		spin_lock(&nv_dev->caps_lock);
 		p->generic_page_kind = nv_dev->caps.generic_page_kind;
 		p->page_kind_generation = nv_dev->caps.page_kind_generation;
 		p->sector_layout = nv_dev->caps.sector_layout;
+		spin_unlock(&nv_dev->caps_lock);
 		p->supports_sync_fd = 1;
 		p->supports_semsurf = 1;
 	}
@@ -3158,8 +3161,11 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 			if (drm_dev) {
 				struct nv_rs_kms_gpu_caps caps;
 
-				if (nv_kms.get_gpu_caps(nv_dev->kms_dev, &caps) == 0)
+				if (nv_kms.get_gpu_caps(nv_dev->kms_dev, &caps) == 0) {
+					spin_lock(&nv_dev->caps_lock);
 					nv_dev->caps = caps;
+					spin_unlock(&nv_dev->caps_lock);
+				}
 				mutex_unlock(&nv_rs_drm_reg_lock);
 				drm_dev_put(drm_dev);
 				return 0;
@@ -3176,6 +3182,7 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 		return -ENOMEM;
 	}
 
+	spin_lock_init(&nv_dev->caps_lock);
 	nv_dev->gpu_id = gpu_id;
 	nv_dev->render_only = tegra_gv11b && (gpu_id == NV_RS_DRM_PLAT_GPU_ID);
 	/*

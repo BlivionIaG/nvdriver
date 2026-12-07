@@ -111,6 +111,7 @@ pub enum Error {
     Truncated,
     InvalidBounds,
     /// WPR1 bounds decoded from `FB_MMU_WPR_INFO` are empty, inverted or misaligned.
+    /// Caller-supplied WPR and blob bounds that fail validation also return this error.
     InvalidWpr,
     /// `FB_MMU_WPR_INFO` never echoed the selected index within `WPR_INFO_POLLS` reads.
     WprReadTimeout,

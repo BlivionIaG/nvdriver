@@ -75,6 +75,7 @@ struct Mock {
     fail_read_on: Option<(u32, NvStatus)>,
     fail_engine_readback: bool,
     drop_engine_reset_bit: bool,
+    engine_readback_override: Option<u32>,
 }
 
 impl Mock {
@@ -120,6 +121,9 @@ impl RegisterIo for Mock {
             }
             if self.drop_engine_reset_bit {
                 return Ok(stored & !ENGINE_RESET);
+            }
+            if let Some(val) = self.engine_readback_override {
+                return Ok(val);
             }
         }
         Ok(match offset {
@@ -837,6 +841,25 @@ fn gv11b_run_pmu_hs_acr_failures() {
             QuiesceFailure::ResetNotAsserted(0)
         ))
     );
+
+    // PRI error readbacks must be rejected even when ENGINE_RESET bit 0 happens to be set.
+    for bad in [0xbad0_0001u32, 0xbadf_0001, 0xffff_ffff] {
+        let mut m = Mock::pmu(0);
+        m.halt = false;
+        m.engine_readback_override = Some(bad);
+        assert_eq!(
+            run(&mut m, &NCOH_INST).0,
+            Err(Error::HaltTimeoutUnquiesced(
+                QuiesceFailure::ResetNotAsserted(bad)
+            ))
+        );
+    }
+
+    // Ordinary readback with ENGINE_RESET bit 0 set confirms reset.
+    let mut m = Mock::pmu(0);
+    m.halt = false;
+    m.engine_readback_override = Some(0x1);
+    assert_eq!(run(&mut m, &NCOH_INST).0, Err(Error::HaltTimeout));
 
     // STARTCPU write error triggers reset and reports quiesced vs unquiesced cleanly.
     let mut m = Mock::pmu(0);

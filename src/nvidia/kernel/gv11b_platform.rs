@@ -181,15 +181,24 @@ impl registers::RegisterIo for CbIo {
 impl gr_golden::Io for CbIo {
     /// A failed read returns all-ones, which `gv11b_gr` treats as a PRI error.
     fn read32(&mut self, offset: u32) -> u32 {
+        if self.err != 0 {
+            return u32::MAX;
+        }
         <Self as registers::RegisterIo>::read32(self, offset).unwrap_or(u32::MAX)
     }
 
     /// Failures are kept in `err` and checked after each `gv11b_gr` step.
     fn write32(&mut self, offset: u32, value: u32) {
+        if self.err != 0 {
+            return;
+        }
         let _ = <Self as registers::RegisterIo>::write32(self, offset, value);
     }
 
     fn delay_us(&mut self, microseconds: u32) {
+        if self.err != 0 {
+            return;
+        }
         if let Some(delay) = self.delay {
             unsafe { delay(microseconds) };
         }
@@ -401,8 +410,15 @@ pub unsafe extern "C" fn nv_rs_gv11b_fb_bringup(
     let Some(mut io) = (unsafe { CbIo::from_ffi(io) }) else {
         return EINVAL;
     };
+    let Some(delay) = io.delay else {
+        return EINVAL;
+    };
     let cfg = unsafe { &*cfg };
-    if let Err(e) = gv11b_fb::privring_enumerate(&mut io, gv11b_fb::PRIVRING_POLLS) {
+    if let Err(e) =
+        gv11b_fb::privring_enumerate_with_delay(&mut io, gv11b_fb::PRIVRING_POLLS, |us| unsafe {
+            delay(us)
+        })
+    {
         return fb_errno(e, &io);
     }
     let Ok(start_results) = registers::RegisterIo::read32(&mut io, PRI_RINGMASTER_START_RESULTS)
@@ -551,14 +567,24 @@ fn compose_blob(
     gv11b_acr::compose_wpr_blob(dst, falcons, wpr).map(|blob| blob.size)
 }
 
+fn is_pri_error(val: u32) -> bool {
+    val == u32::MAX || (val >> 20) == 0xbad
+}
+
 /// Ensures `PGRAPH` is out of reset so the HS ACR can bootstrap FECS/GPCCS.
 fn enable_gr_engine(io: &mut CbIo) -> Result<(), NvStatus> {
     use registers::RegisterIo;
     let enable = io.read32(gr_golden::PMC_ENABLE)?;
+    if is_pri_error(enable) {
+        return Err(gr_golden::GENERIC);
+    }
     if enable & gr_golden::PMC_ENABLE_GR == 0 {
         io.write32(gr_golden::PMC_ENABLE, enable | gr_golden::PMC_ENABLE_GR)?;
         // Read back so the enable has landed before the PMU starts.
-        io.read32(gr_golden::PMC_ENABLE)?;
+        let readback = io.read32(gr_golden::PMC_ENABLE)?;
+        if is_pri_error(readback) || readback & gr_golden::PMC_ENABLE_GR == 0 {
+            return Err(gr_golden::GENERIC);
+        }
     }
     Ok(())
 }
@@ -567,9 +593,11 @@ fn enable_gr_engine(io: &mut CbIo) -> Result<(), NvStatus> {
 /// and boots the HS ACR on the PMU by PIO (`gv11b_acr::run_pmu_hs_acr`), picking
 /// the prod or dbg HS signature from the live SCP debug state.
 ///
-/// `acr` is a writable copy of `acr_ucode_prod.bin`. `out` receives the post-halt
-/// status whenever the PMU halted (success or `-EIO`). Returns `-EOPNOTSUPP` when
-/// `priv_sec_en` is not fused (non-secure FECS load is not implemented) and
+/// `acr` is a writable copy of `acr_ucode_prod.bin`. `out` is populated ONLY when
+/// the PMU halted and all four post-halt status register reads succeeded (`0` or
+/// `AcrFailed` `-EIO`); on any other failure (including a failed post-halt read),
+/// `out` is left unwritten and must be treated as unavailable. Returns `-EOPNOTSUPP`
+/// when `priv_sec_en` is not fused (non-secure FECS load is not implemented) and
 /// `-EBUSY` when the PMU could not be confirmed in reset: the caller must then
 /// keep the blob and instance block pinned.
 ///
@@ -874,8 +902,13 @@ mod bringup_tests {
         pmu_started: bool,
         mailbox0_after: u32,
         drop_engine_reset: bool,
+        engine_readback_override: Option<u32>,
         privring_stuck: bool,
+        privring_busy_reads: u32,
+        pmc_enable_sticky_zero: bool,
+        pmc_enable_readback_override: Option<u32>,
         fail_read: Option<u32>,
+        fail_write: Option<u32>,
         last_fecs_method: u32,
     }
 
@@ -906,10 +939,27 @@ mod bringup_tests {
             let stored = self.regs.get(&off).copied().unwrap_or(0);
             Some(match off {
                 // The ring master clears its command once enumeration finishes.
-                PRIVRING_CMD if !self.privring_stuck => 0,
+                PRIVRING_CMD if self.privring_stuck => 4,
+                PRIVRING_CMD if self.privring_busy_reads > 0 => {
+                    self.privring_busy_reads -= 1;
+                    4
+                }
+                PRIVRING_CMD => 0,
                 PMU_CPUCTL if self.halt && self.pmu_started => CPUCTL_HALTED,
                 PMU_MAILBOX0 => self.mailbox0_after,
+                PMU_ENGINE if self.pmu_started && self.engine_readback_override.is_some() => {
+                    self.engine_readback_override.unwrap()
+                }
                 PMU_ENGINE if self.drop_engine_reset => stored & !1,
+                gr_golden::PMC_ENABLE if self.pmc_enable_sticky_zero => {
+                    stored & !gr_golden::PMC_ENABLE_GR
+                }
+                gr_golden::PMC_ENABLE
+                    if self.pmc_enable_readback_override.is_some()
+                        && self.writes.iter().any(|&(r, _)| r == gr_golden::PMC_ENABLE) =>
+                {
+                    self.pmc_enable_readback_override.unwrap()
+                }
                 gv11b_acr::FB_MMU_WPR_INFO => self.wpr_info[(stored & 3) as usize],
                 gr_golden::FECS_MAILBOX0 => match self.last_fecs_method {
                     gv11b_gr::FECS_METHOD_IMAGE_SIZE => 0x1_2000,
@@ -922,7 +972,10 @@ mod bringup_tests {
             })
         }
 
-        fn write(&mut self, off: u32, value: u32) {
+        fn write(&mut self, off: u32, value: u32) -> bool {
+            if self.fail_write == Some(off) {
+                return false;
+            }
             self.writes.push((off, value));
             if off == PMU_CPUCTL && (value & CPUCTL_STARTCPU) != 0 {
                 self.pmu_started = true;
@@ -931,6 +984,7 @@ mod bringup_tests {
                 self.last_fecs_method = value;
             }
             self.regs.insert(off, value);
+            true
         }
 
         fn wrote(&self, off: u32) -> Vec<u32> {
@@ -954,8 +1008,11 @@ mod bringup_tests {
     }
 
     unsafe extern "C" fn fake_write(ctx: *mut c_void, off: u32, value: u32) -> i32 {
-        unsafe { &mut *ctx.cast::<FakeGpu>() }.write(off, value);
-        0
+        if unsafe { &mut *ctx.cast::<FakeGpu>() }.write(off, value) {
+            0
+        } else {
+            ENODEV
+        }
     }
 
     unsafe extern "C" fn fake_delay(_us: u32) {}
@@ -1107,9 +1164,54 @@ mod bringup_tests {
             unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec) },
             EINVAL
         );
+        let no_delay = Gv11bRegIo {
+            delay_us: None,
+            ..regio(&mut gpu)
+        };
+        assert_eq!(
+            unsafe { nv_rs_gv11b_fb_bringup(&no_delay, &FB_CFG, &mut sec) },
+            EINVAL
+        );
         assert_eq!(
             unsafe { nv_rs_gv11b_fb_bringup(ptr::null(), &FB_CFG, &mut sec) },
             EINVAL
+        );
+    }
+
+    #[test]
+    fn fb_bringup_delays_between_privring_polls() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        static DELAY_CALLS: AtomicU32 = AtomicU32::new(0);
+        static LAST_DELAY_US: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "C" fn record_delay(us: u32) {
+            DELAY_CALLS.fetch_add(1, Ordering::Relaxed);
+            LAST_DELAY_US.store(us, Ordering::Relaxed);
+        }
+
+        // Immediate clear invokes zero delays.
+        DELAY_CALLS.store(0, Ordering::Relaxed);
+        let mut gpu = FakeGpu::new();
+        let io = Gv11bRegIo {
+            delay_us: Some(record_delay),
+            ..regio(&mut gpu)
+        };
+        let mut sec = Gv11bSecState::default();
+        assert_eq!(unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec) }, 0);
+        assert_eq!(DELAY_CALLS.load(Ordering::Relaxed), 0);
+
+        // Multi-poll clear invokes 500 us delay between attempts.
+        DELAY_CALLS.store(0, Ordering::Relaxed);
+        let mut gpu = FakeGpu::new();
+        gpu.privring_busy_reads = 2;
+        let io = Gv11bRegIo {
+            delay_us: Some(record_delay),
+            ..regio(&mut gpu)
+        };
+        assert_eq!(unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec) }, 0);
+        assert_eq!(DELAY_CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            LAST_DELAY_US.load(Ordering::Relaxed),
+            gv11b_fb::PRIVRING_POLL_DELAY_US
         );
     }
 
@@ -1191,6 +1293,41 @@ mod bringup_tests {
             "unquiesced PMU keeps DMA pinned"
         );
 
+        // PRI error readbacks on PMU_ENGINE also fail with -EBUSY even if bit 0 is set.
+        for bad in [0xbad0_0001u32, 0xbadf_0001, 0xffff_ffff] {
+            let mut gpu = FakeGpu::new();
+            gpu.halt = false;
+            gpu.engine_readback_override = Some(bad);
+            assert_eq!(run(&mut gpu, &mut status), EBUSY);
+        }
+
+        // Ordinary 0x1 readback confirms reset (-ETIMEDOUT, not -EBUSY).
+        let mut gpu = FakeGpu::new();
+        gpu.halt = false;
+        gpu.engine_readback_override = Some(0x1);
+        assert_eq!(run(&mut gpu, &mut status), ETIMEDOUT);
+
+        // PMC_ENABLE remaining clear on post-write readback fails with -EIO before PMU start.
+        let mut gpu = FakeGpu::new();
+        gpu.pmc_enable_sticky_zero = true;
+        assert_eq!(run(&mut gpu, &mut status), EIO);
+        assert!(gpu.wrote(PMU_CPUCTL).is_empty());
+
+        // PRI error values on initial or post-write PMC_ENABLE readback fail with -EIO before PMU start.
+        for bad in [0xbad0_1000u32, 0xffff_ffff] {
+            let mut gpu = FakeGpu::new();
+            gpu.regs.insert(gr_golden::PMC_ENABLE, bad);
+            assert_eq!(run(&mut gpu, &mut status), EIO);
+            assert!(gpu.wrote(gr_golden::PMC_ENABLE).is_empty());
+            assert!(gpu.wrote(PMU_CPUCTL).is_empty());
+
+            let mut gpu = FakeGpu::new();
+            gpu.pmc_enable_readback_override = Some(bad);
+            assert_eq!(run(&mut gpu, &mut status), EIO);
+            assert_eq!(gpu.wrote(gr_golden::PMC_ENABLE), [gr_golden::PMC_ENABLE_GR]);
+            assert!(gpu.wrote(PMU_CPUCTL).is_empty());
+        }
+
         let mut gpu = FakeGpu::new();
         let io = regio(&mut gpu);
         let mut file = acr_file();
@@ -1262,6 +1399,20 @@ mod bringup_tests {
         gpu.fail_read = Some(gv11b_gr::FUSE_OPT_ECC_EN);
         let io = regio(&mut gpu);
         assert_eq!(unsafe { nv_rs_gv11b_gr_bringup(&io, &mut state) }, ENODEV);
+
+        // If FECS_MAILBOX0 write fails (even when FECS_MAILBOX0 already reads MAILBOX_PASS),
+        // CbIo must short-circuit all subsequent writes and reads and return the recorded errno.
+        let mut gpu = FakeGpu::new();
+        gpu.fail_write = Some(gr_golden::FECS_MAILBOX0);
+        let io = regio(&mut gpu);
+        assert_eq!(unsafe { nv_rs_gv11b_gr_bringup(&io, &mut state) }, ENODEV);
+        assert!(gpu.wrote(gv11b_gr::FECS_MAILBOX1).is_empty());
+        assert!(gpu.wrote(gv11b_gr::FECS_MAILBOX6).is_empty());
+        assert!(gpu.wrote(gv11b_gr::FECS_CPUCTL_ALIAS).is_empty());
+        assert!(gpu.wrote(gr_golden::GR_CUR_CTX).is_empty());
+        assert!(gpu.wrote(gr_golden::FECS_METHOD_PUSH).is_empty());
+        assert!(gpu.wrote(gr_golden::FECS_METHOD_DATA).is_empty());
+        assert!(gpu.wrote(gr_golden::FECS_MAILBOX0_CLEAR).is_empty());
 
         let mut gpu = FakeGpu::new();
         let io = Gv11bRegIo {

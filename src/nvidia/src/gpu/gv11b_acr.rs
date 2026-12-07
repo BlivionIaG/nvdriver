@@ -781,7 +781,7 @@ fn assert_pmu_reset<R: RegisterIo>(io: &mut R) -> Result<(), QuiesceFailure> {
         _ => QuiesceFailure::ResetNotAsserted(0),
     })?;
     let val = io.read32(PMU_ENGINE).map_err(QuiesceFailure::Io)?;
-    if val & ENGINE_RESET == 0 {
+    if val == u32::MAX || (val >> 20) == 0xbad || val & ENGINE_RESET == 0 {
         return Err(QuiesceFailure::ResetNotAsserted(val));
     }
     Ok(())

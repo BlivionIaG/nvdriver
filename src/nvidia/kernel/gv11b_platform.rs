@@ -425,8 +425,9 @@ pub unsafe extern "C" fn nv_rs_gv11b_fb_bringup(
     else {
         return io.errno(EIO);
     };
-    if start_results & PRI_RINGMASTER_START_RESULTS_CONNECTIVITY_PASS
-        != PRI_RINGMASTER_START_RESULTS_CONNECTIVITY_PASS
+    if gv11b_acr::is_pri_error(start_results)
+        || start_results & PRI_RINGMASTER_START_RESULTS_CONNECTIVITY_PASS
+            != PRI_RINGMASTER_START_RESULTS_CONNECTIVITY_PASS
     {
         return EIO;
     }
@@ -567,22 +568,18 @@ fn compose_blob(
     gv11b_acr::compose_wpr_blob(dst, falcons, wpr).map(|blob| blob.size)
 }
 
-fn is_pri_error(val: u32) -> bool {
-    val == u32::MAX || (val >> 20) == 0xbad
-}
-
 /// Ensures `PGRAPH` is out of reset so the HS ACR can bootstrap FECS/GPCCS.
 fn enable_gr_engine(io: &mut CbIo) -> Result<(), NvStatus> {
     use registers::RegisterIo;
     let enable = io.read32(gr_golden::PMC_ENABLE)?;
-    if is_pri_error(enable) {
+    if gv11b_acr::is_pri_error(enable) {
         return Err(gr_golden::GENERIC);
     }
     if enable & gr_golden::PMC_ENABLE_GR == 0 {
         io.write32(gr_golden::PMC_ENABLE, enable | gr_golden::PMC_ENABLE_GR)?;
         // Read back so the enable has landed before the PMU starts.
         let readback = io.read32(gr_golden::PMC_ENABLE)?;
-        if is_pri_error(readback) || readback & gr_golden::PMC_ENABLE_GR == 0 {
+        if gv11b_acr::is_pri_error(readback) || readback & gr_golden::PMC_ENABLE_GR == 0 {
             return Err(gr_golden::GENERIC);
         }
     }
@@ -903,6 +900,8 @@ mod bringup_tests {
         mailbox0_after: u32,
         drop_engine_reset: bool,
         engine_readback_override: Option<u32>,
+        engine_post_start_override: Option<u32>,
+        cpuctl_after_start_override: Option<u32>,
         privring_stuck: bool,
         privring_busy_reads: u32,
         pmc_enable_sticky_zero: bool,
@@ -945,8 +944,14 @@ mod bringup_tests {
                     4
                 }
                 PRIVRING_CMD => 0,
+                PMU_CPUCTL if self.pmu_started && self.cpuctl_after_start_override.is_some() => {
+                    self.cpuctl_after_start_override.unwrap()
+                }
                 PMU_CPUCTL if self.halt && self.pmu_started => CPUCTL_HALTED,
                 PMU_MAILBOX0 => self.mailbox0_after,
+                PMU_ENGINE if self.pmu_started && self.engine_post_start_override.is_some() => {
+                    self.engine_post_start_override.unwrap()
+                }
                 PMU_ENGINE if self.pmu_started && self.engine_readback_override.is_some() => {
                     self.engine_readback_override.unwrap()
                 }
@@ -1092,7 +1097,7 @@ mod bringup_tests {
 
     #[test]
     fn fb_bringup_rejects_privring_connectivity_failure() {
-        for start_results in [0u32, 0x2] {
+        for start_results in [0u32, 0x2, u32::MAX, 0xbad0_0001] {
             let mut gpu = FakeGpu::new();
             gpu.regs.insert(PRI_RINGMASTER_START_RESULTS, start_results);
             let io = regio(&mut gpu);
@@ -1111,6 +1116,34 @@ mod bringup_tests {
                 "fb_init_sysmem must not run when privring connectivity fails"
             );
         }
+
+        // Security fuse PRI error must fail with -EIO before fb_init_sysmem.
+        for reg in [
+            gv11b_acr::FUSE_OPT_PRIV_SEC_EN,
+            gv11b_acr::FUSE_OPT_SEC_DEBUG_EN,
+            gv11b_acr::PWR_PMU_SCPCTL_STAT,
+        ] {
+            let mut gpu = FakeGpu::new();
+            gpu.regs.insert(reg, u32::MAX);
+            let io = regio(&mut gpu);
+            let mut sec = Gv11bSecState::default();
+            assert_eq!(
+                unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec) },
+                EIO
+            );
+            assert!(gpu.wrote(FB_NISO_FLUSH).is_empty());
+        }
+
+        // PRI error in WPR1 bounds must fail with -EIO rather than reporting wpr1_valid = 0.
+        let mut gpu = FakeGpu::new();
+        gpu.wpr_info[2] = 0x00c9_8002;
+        gpu.wpr_info[3] = 0xbad0_0003;
+        let io = regio(&mut gpu);
+        let mut sec = Gv11bSecState::default();
+        assert_eq!(
+            unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec) },
+            EIO
+        );
 
         let mut gpu = FakeGpu::new();
         gpu.fail_read = Some(PRI_RINGMASTER_START_RESULTS);
@@ -1298,6 +1331,26 @@ mod bringup_tests {
             let mut gpu = FakeGpu::new();
             gpu.halt = false;
             gpu.engine_readback_override = Some(bad);
+            assert_eq!(run(&mut gpu, &mut status), EBUSY);
+        }
+
+        // Initial PRI error on PMU_ENGINE during post-start reset must fail with -EBUSY without writing back.
+        let mut gpu = FakeGpu::new();
+        gpu.halt = false;
+        gpu.engine_post_start_override = Some(0xbad0_0000);
+        assert_eq!(run(&mut gpu, &mut status), EBUSY);
+        assert_eq!(gpu.wrote(PMU_ENGINE), [1, 0]);
+
+        // PRI error readback on PMU_CPUCTL must trigger assert_pmu_reset (-EIO if reset confirmed, -EBUSY if not).
+        for bad in [u32::MAX, 0xbad0_0010u32] {
+            let mut gpu = FakeGpu::new();
+            gpu.cpuctl_after_start_override = Some(bad);
+            assert_eq!(run(&mut gpu, &mut status), EIO);
+            assert_eq!(gpu.wrote(PMU_ENGINE), [1, 0, 1]);
+
+            let mut gpu = FakeGpu::new();
+            gpu.cpuctl_after_start_override = Some(bad);
+            gpu.drop_engine_reset = true;
             assert_eq!(run(&mut gpu, &mut status), EBUSY);
         }
 

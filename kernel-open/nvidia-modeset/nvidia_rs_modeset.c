@@ -1061,16 +1061,30 @@ static int kms_init_rm_session(struct nv_rs_kms_device *dev)
 	u32 disp_params = 0;
 	u32 st, h, head_count;
 	struct nv0073_get_num_heads_params heads_p;
-	int rc;
-
-	rc = kms_find_device_instance_strict(dev->gpu_id, &dev_inst);
-	if (rc != 0)
-		return rc;
 
 	/* Root client (NV01_ROOT_CLIENT = 0x0000): capture RM-assigned client handle. */
 	st = kms_rm_alloc_root(&h_client);
 	if (st != 0 || h_client == 0)
 		return -EIO;
+
+	/* Query the GPU's attached RM device_instance after open_gpu() rather
+	 * than its registry enumeration slot, which can differ when an earlier
+	 * registered GPU has not been opened yet. */
+	if (dev->gpu_id == 0) {
+		dev_inst = 0;
+	} else {
+		u32 id_info[8];
+
+		memset(id_info, 0, sizeof(id_info));
+		id_info[0] = dev->gpu_id;
+		st = kms_rm_control(h_client, h_client, 0x00000205U,
+				    id_info, sizeof(id_info));
+		if (st != 0) {
+			kms_rm_free(h_client, 0, h_client);
+			return -ENODEV;
+		}
+		dev_inst = id_info[2]; /* NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS.deviceInstance (+0x08) */
+	}
 
 	/* Device (0x0080): bind to the exact device instance matching dev->gpu_id. */
 	memset(dev_params, 0, sizeof(dev_params));
@@ -1345,7 +1359,7 @@ static int kms_try_attach_rm_locked(struct nv_rs_kms_device *dev)
 	if (rc != 0) {
 		pr_warn("nvidia_rs_modeset: deferred open_gpu failed for gpu_id=0x%x: %d\n",
 			dev->gpu_id, rc);
-		return 0;
+		return rc;
 	}
 
 	dev->rm_open = true;

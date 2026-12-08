@@ -59,7 +59,11 @@ const fn next_run_index(from: usize) -> Option<usize> {
 /// An error reported by a sibling `gv11b_*` stage or by runtime servicing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
-    Bringup(BringupError),
+    /// `gv11b_bringup` plan/validation fault. Deterministic for the same inputs,
+    /// so retrying cannot succeed; if raised while runtime DMA may still be
+    /// live (`quiesced: false`), DMA buffers must stay pinned until a platform
+    /// reset completes before entering `Failed`.
+    Bringup { err: BringupError, quiesced: bool },
     /// `gv11b_fb` / MMU hub fault. `Io` and `Timeout` leave FB/MMU in-flight
     /// DMA ambiguous unless the caller has confirmed partition-wide engine and
     /// MMU/DMA quiescence.
@@ -78,10 +82,7 @@ pub enum Fault {
     /// `gv11b_gr` returns raw `NvStatus` (PRI error, timeout, mailbox fail)
     /// without stopping FECS/GPCCS; the caller must confirm partition-wide
     /// quiescence before a power-cycle replay is allowed.
-    Gr {
-        status: NvStatus,
-        quiesced: bool,
-    },
+    Gr { status: NvStatus, quiesced: bool },
     /// Partition power-off failed or aborted after hardware state may have
     /// changed; DMA stays pinned until a platform reset completes.
     PowerOffFailed,
@@ -104,7 +105,10 @@ pub enum Recovery {
 const fn is_unquiesced(fault: Fault) -> bool {
     matches!(
         fault,
-        Fault::Fb {
+        Fault::Bringup {
+            quiesced: false,
+            ..
+        } | Fault::Fb {
             quiesced: false,
             ..
         } | Fault::Acr {
@@ -120,7 +124,7 @@ const fn is_unquiesced(fault: Fault) -> bool {
 /// Classifies a sibling-module error into a recovery class.
 pub const fn classify(fault: Fault) -> Recovery {
     match fault {
-        Fault::Bringup(_) => Recovery::Fatal,
+        Fault::Bringup { .. } => Recovery::Fatal,
         Fault::Fb { err, quiesced } => classify_fb(err, quiesced),
         Fault::Acr { err, gr_quiesced } => classify_acr(err, gr_quiesced),
         Fault::Gr { quiesced, .. } => replay_if_quiesced(quiesced),
@@ -1111,7 +1115,10 @@ mod tests {
 
     #[test]
     fn fatal_faults_abort_without_retry_and_ignore_platform_reset() {
-        let fault = Fault::Bringup(BringupError::UnalignedWpr);
+        let fault = Fault::Bringup {
+            err: BringupError::UnalignedWpr,
+            quiesced: true,
+        };
         let mut pm = Gv11bPm::new(5);
         pm.step(PmEvent::PowerOn).unwrap();
         assert_eq!(
@@ -1230,10 +1237,15 @@ mod tests {
             classify(Fault::PowerOffFailed),
             Recovery::PinUntilPlatformReset
         );
-        assert_eq!(
-            classify(Fault::Bringup(BringupError::DmaOutOfRange)),
-            Recovery::Fatal
-        );
+        for quiesced in [true, false] {
+            assert_eq!(
+                classify(Fault::Bringup {
+                    err: BringupError::DmaOutOfRange,
+                    quiesced,
+                }),
+                Recovery::Fatal
+            );
+        }
     }
 
     #[test]
@@ -1346,7 +1358,10 @@ mod tests {
 
     #[test]
     fn fatal_fault_during_pending_power_operation_is_retained() {
-        let fatal = Fault::Bringup(BringupError::UnalignedWpr);
+        let fatal = Fault::Bringup {
+            err: BringupError::UnalignedWpr,
+            quiesced: true,
+        };
         // Fatal-only during PoweringOff resolves directly to Failed(fatal) on
         // PowerOffDone, RailgateRefused, and PlatformResetDone(op).
         for outcome in [
@@ -1402,7 +1417,10 @@ mod tests {
 
     #[test]
     fn pin_and_fatal_faults_are_tracked_independently_until_reset() {
-        let fatal = Fault::Bringup(BringupError::UnalignedWpr);
+        let fatal = Fault::Bringup {
+            err: BringupError::UnalignedWpr,
+            quiesced: true,
+        };
         let second_fatal = Fault::Fb {
             err: gv11b_fb::Error::Alignment,
             quiesced: true,
@@ -1489,7 +1507,10 @@ mod tests {
 
     #[test]
     fn fatal_then_power_off_failed_preserves_pin_and_rejects_stale_op_reset() {
-        let fatal = Fault::Bringup(BringupError::UnalignedWpr);
+        let fatal = Fault::Bringup {
+            err: BringupError::UnalignedWpr,
+            quiesced: true,
+        };
 
         // Both PoweringOff and PowerCycling preserve PowerOffFailed's pin
         // obligation alongside a pending fatal fault.
@@ -1578,7 +1599,14 @@ mod tests {
         assert!(is_unquiesced(unquiesced_fatal));
         assert!(!is_unquiesced(quiesced_fatal));
         assert!(is_unquiesced(Fault::PowerOffFailed));
-        assert!(!is_unquiesced(Fault::Bringup(BringupError::UnalignedWpr)));
+        assert!(is_unquiesced(Fault::Bringup {
+            err: BringupError::UnalignedWpr,
+            quiesced: false,
+        }));
+        assert!(!is_unquiesced(Fault::Bringup {
+            err: BringupError::UnalignedWpr,
+            quiesced: true,
+        }));
 
         // Direct unquiesced fatal fault pins DMA until platform reset, then fails.
         let mut pm = Gv11bPm::new(1);
@@ -2074,5 +2102,157 @@ mod tests {
         );
         assert_eq!(pm.state(), PmState::Failed(fatal));
         assert!(pm.step(PmEvent::PowerOn).is_err());
+    }
+
+    #[test]
+    fn unquiesced_bringup_fault_pins_until_reset_while_quiesced_aborts() {
+        let unquiesced_bringup = Fault::Bringup {
+            err: BringupError::UnalignedWpr,
+            quiesced: false,
+        };
+        let quiesced_bringup = Fault::Bringup {
+            err: BringupError::UnalignedWpr,
+            quiesced: true,
+        };
+
+        // Active + unquiesced Bringup -> AbortPinned + Pinned(..., fatal_after_reset: Some(fault))
+        // -> PlatformResetDone(reset_id) -> Failed(fault).
+        let mut pm = Gv11bPm::new(1);
+        boot(&mut pm);
+        let Ok(PmAction::AbortPinned { fault, reset_id }) =
+            pm.step(PmEvent::RuntimeFault(unquiesced_bringup))
+        else {
+            panic!("expected AbortPinned");
+        };
+        assert_eq!(fault, unquiesced_bringup);
+        assert_eq!(
+            pm.state(),
+            PmState::Pinned {
+                fault: unquiesced_bringup,
+                reset_id,
+                fatal_after_reset: Some(unquiesced_bringup),
+            }
+        );
+        assert!(pm.step(PmEvent::PowerOn).is_err());
+        assert_eq!(
+            pm.step(PmEvent::PlatformResetDone(reset_id)),
+            Ok(PmAction::None)
+        );
+        assert_eq!(pm.state(), PmState::Failed(unquiesced_bringup));
+        assert!(pm.step(PmEvent::PowerOn).is_err());
+
+        // Active + quiesced Bringup -> Abort(fault) -> Failed(fault).
+        let mut pm = Gv11bPm::new(1);
+        boot(&mut pm);
+        assert_eq!(
+            pm.step(PmEvent::RuntimeFault(quiesced_bringup)),
+            Ok(PmAction::Abort(quiesced_bringup))
+        );
+        assert_eq!(pm.state(), PmState::Failed(quiesced_bringup));
+        assert!(pm.step(PmEvent::PowerOn).is_err());
+
+        // Exhausted + unquiesced Bringup -> AbortPinned preserving reset_id
+        // -> PlatformResetDone(reset_id) -> Failed(fault).
+        let (mut pm, reset_id, _) = enter_exhausted();
+        assert_eq!(
+            pm.step(PmEvent::RuntimeFault(unquiesced_bringup)),
+            Ok(PmAction::AbortPinned {
+                fault: unquiesced_bringup,
+                reset_id,
+            })
+        );
+        assert_eq!(
+            pm.state(),
+            PmState::Pinned {
+                fault: unquiesced_bringup,
+                reset_id,
+                fatal_after_reset: Some(unquiesced_bringup),
+            }
+        );
+        assert!(pm.step(PmEvent::PowerOn).is_err());
+        assert_eq!(
+            pm.step(PmEvent::PlatformResetDone(reset_id)),
+            Ok(PmAction::None)
+        );
+        assert_eq!(pm.state(), PmState::Failed(unquiesced_bringup));
+        assert!(pm.step(PmEvent::PowerOn).is_err());
+
+        // PoweringOff and PowerCycling record both pending_pin and pending_fatal
+        // for an unquiesced Bringup fault.
+        for outcome in [PmEvent::PowerOffDone, PmEvent::RailgateRefused] {
+            let mut pm = Gv11bPm::new(1);
+            boot(&mut pm);
+            pm.step(PmEvent::GoIdle).unwrap();
+            let PmAction::PowerOff(op) = pm.step(PmEvent::Railgate).unwrap() else {
+                panic!("expected PowerOff");
+            };
+            assert_eq!(
+                pm.step(PmEvent::RuntimeFault(unquiesced_bringup)),
+                Ok(PmAction::None)
+            );
+            assert_eq!(
+                pm.state(),
+                PmState::PoweringOff {
+                    op_id: op,
+                    pending_pin: Some(unquiesced_bringup),
+                    pending_fatal: Some(unquiesced_bringup),
+                    pending_replay: None,
+                }
+            );
+            let Ok(PmAction::AbortPinned { fault, reset_id }) = pm.step(outcome(op)) else {
+                panic!("expected AbortPinned");
+            };
+            assert_eq!(fault, unquiesced_bringup);
+            assert_eq!(
+                pm.state(),
+                PmState::Pinned {
+                    fault: unquiesced_bringup,
+                    reset_id,
+                    fatal_after_reset: Some(unquiesced_bringup),
+                }
+            );
+            assert_eq!(
+                pm.step(PmEvent::PlatformResetDone(reset_id)),
+                Ok(PmAction::None)
+            );
+            assert_eq!(pm.state(), PmState::Failed(unquiesced_bringup));
+        }
+
+        let mut pm = Gv11bPm::new(1);
+        boot(&mut pm);
+        let PmAction::PowerCycle(op) = pm.step(PmEvent::RuntimeFault(TIMEOUT)).unwrap() else {
+            panic!("expected PowerCycle");
+        };
+        assert_eq!(
+            pm.step(PmEvent::RuntimeFault(unquiesced_bringup)),
+            Ok(PmAction::None)
+        );
+        assert_eq!(
+            pm.state(),
+            PmState::PowerCycling {
+                op_id: op,
+                fault: TIMEOUT,
+                pending_pin: Some(unquiesced_bringup),
+                pending_fatal: Some(unquiesced_bringup),
+            }
+        );
+        let Ok(PmAction::AbortPinned { fault, reset_id }) = pm.step(PmEvent::PowerOffDone(op))
+        else {
+            panic!("expected AbortPinned");
+        };
+        assert_eq!(fault, unquiesced_bringup);
+        assert_eq!(
+            pm.state(),
+            PmState::Pinned {
+                fault: unquiesced_bringup,
+                reset_id,
+                fatal_after_reset: Some(unquiesced_bringup),
+            }
+        );
+        assert_eq!(
+            pm.step(PmEvent::PlatformResetDone(reset_id)),
+            Ok(PmAction::None)
+        );
+        assert_eq!(pm.state(), PmState::Failed(unquiesced_bringup));
     }
 }

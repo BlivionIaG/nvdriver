@@ -195,7 +195,7 @@ pub enum PmState {
     /// `PlatformResetDone` satisfies `pending_replay` via `Railgated` and
     /// subsequent boot).
     PoweringOff {
-        op_id: u32,
+        op_id: u64,
         pending_pin: Option<Fault>,
         pending_fatal: Option<Fault>,
         pending_replay: Option<Fault>,
@@ -205,7 +205,7 @@ pub enum PmState {
     /// `pending_pin` and `pending_fatal` track pin-class and fatal faults
     /// raised meanwhile independently.
     PowerCycling {
-        op_id: u32,
+        op_id: u64,
         fault: Fault,
         pending_pin: Option<Fault>,
         pending_fatal: Option<Fault>,
@@ -215,7 +215,7 @@ pub enum PmState {
     /// `None` or entering terminal `Failed(fatal)` when `Some(fatal)`.
     Pinned {
         fault: Fault,
-        reset_id: u32,
+        reset_id: u64,
         fatal_after_reset: Option<Fault>,
     },
     /// Replay-class recovery exhausted its retry budget.
@@ -226,12 +226,12 @@ pub enum PmState {
     /// - A quiesced fatal `RuntimeFault` records `fatal_after_reset` if unset
     ///   and remains in `Exhausted` under the same `reset_id`.
     /// - A pin-class or unquiesced fatal `RuntimeFault` escalates to
-    ///   `Pinned` under the same `reset_id` (`HoldPinned(reset_id)` or
-    ///   `AbortPinned { fault: fatal, reset_id }`), preserving any recorded
+    ///   `Pinned` under the same `reset_id`
+    ///   (`EscalateReset { reset_id, fatal }`), preserving any recorded
     ///   `fatal_after_reset`.
     Exhausted {
         fault: Fault,
-        reset_id: u32,
+        reset_id: u64,
         fatal_after_reset: Option<Fault>,
     },
     /// Deterministic fatal configuration/input error; terminal state.
@@ -265,7 +265,7 @@ pub enum PmEvent {
     Busy,
     Railgate,
     /// Platform executor completed the matching `PowerOff(op_id)` or `PowerCycle(op_id)`.
-    PowerOffDone(u32),
+    PowerOffDone(u64),
     /// Platform executor aborted the matching `PowerOff(op_id)` / `PowerCycle(op_id)`
     /// after hardware power/quiescence state may have been altered.
     ///
@@ -277,7 +277,7 @@ pub enum PmEvent {
     /// `AbortPinned { fault, reset_id }`); `PlatformResetDone(op_id)` is then
     /// rejected as stale, and any platform reset after the failure must be
     /// acknowledged with `PlatformResetDone(reset_id)`.
-    PowerOffFailed(u32),
+    PowerOffFailed(u64),
     /// Platform executor refused `PowerOff(op_id)` before touching hardware state
     /// (original drained `Idle` state remains intact). Valid only from
     /// `PoweringOff`.
@@ -294,7 +294,7 @@ pub enum PmEvent {
     /// In both the clean-refusal and pending-replay outcomes, the `GoIdle`
     /// work-submission barrier remains active until `Busy` returns the machine
     /// to `Active` or a fresh boot completes with `PmAction::Ready`.
-    RailgateRefused(u32),
+    RailgateRefused(u64),
     /// Platform executor aborted the matching `PowerCycle(op_id)` before
     /// cutting hardware power (having confirmed quiescence without altering
     /// hardware power state) after observing `pending_pin` or `pending_fatal`.
@@ -308,10 +308,11 @@ pub enum PmEvent {
     ///   transitions to `Pinned` (`HoldPinned(reset_id)` or
     ///   `AbortPinned { fault: fatal, reset_id }`) until
     ///   `PlatformResetDone(reset_id)`.
-    PowerCycleAborted(u32),
+    PowerCycleAborted(u64),
     /// The platform reset the GPU partition for the episode identified by the
     /// ID: the `op_id` of a pending `PowerOff`/`PowerCycle`, or the `reset_id`
-    /// of `Pinned`/`Exhausted`. A stale or duplicate ID is rejected.
+    /// of `Pinned`/`Exhausted`. A stale, duplicate, or exhausted (`0`) ID is
+    /// rejected.
     ///
     /// Delivery order with `PowerOffFailed`: for a pending power operation the
     /// executor must deliver `PlatformResetDone(op_id)` only after the reset has
@@ -325,7 +326,7 @@ pub enum PmEvent {
     /// Refills the retry budget and returns to `Railgated`, unless a fatal
     /// fault was raised while the operation, pin, or exhaustion reset was
     /// active, in which case the machine enters terminal `Failed(fatal)`.
-    PlatformResetDone(u32),
+    PlatformResetDone(u64),
 }
 
 /// What the caller must do next.
@@ -341,7 +342,7 @@ pub enum PmAction {
     /// Before cutting hardware power, the executor must re-check `state()` for
     /// `pending_pin: Some(_)` or `pending_fatal: Some(_)` and refuse with
     /// `RailgateRefused(op_id)` if either is set.
-    PowerOff(u32),
+    PowerOff(u64),
     /// Power-cycle the partition for replay recovery:
     ///
     /// 1. Before cutting hardware power (whether entered from `Active` via a
@@ -375,38 +376,46 @@ pub enum PmAction {
     ///    enters `Pinned` (`HoldPinned(reset_id)` or `AbortPinned`); the
     ///    executor must NOT send `PowerOn`, and must keep DMA pinned until it
     ///    reports `PlatformResetDone(reset_id)`.
-    PowerCycle(u32),
-    /// Keep DMA buffers pinned and request a platform reset; report it with
-    /// `PlatformResetDone(reset_id)`. The executor must establish/maintain a
-    /// work-submission barrier (preventing new submissions) before requesting
-    /// the platform reset and keep it active until `PmAction::Ready` or
-    /// terminal teardown, without requiring a successful DMA drain on paths
-    /// where DMA quiescence could not be confirmed.
-    HoldPinned(u32),
-    /// Deterministic fatal fault raised alongside unconfirmed DMA quiescence:
-    /// report `fault`, keep DMA buffers pinned until a platform reset
-    /// completes, then report `PlatformResetDone(reset_id)`, after which the
-    /// machine enters terminal `PmState::Failed(fault)` instead of `Railgated`.
-    /// The executor must establish/maintain a work-submission barrier
-    /// (preventing new submissions) before requesting the platform reset and
-    /// keep it active until `PmAction::Ready` or terminal teardown, without
-    /// requiring a successful DMA drain on paths where DMA quiescence could not
-    /// be confirmed.
-    AbortPinned { fault: Fault, reset_id: u32 },
-    /// Retry budget exhausted: report the fault and request a platform reset;
-    /// report it with `PlatformResetDone(reset_id)`. The executor must
+    PowerCycle(u64),
+    /// Freshly minted reset episode: keep DMA buffers pinned and request a
+    /// platform reset; report it with `PlatformResetDone(reset_id)`. The
+    /// executor must establish/maintain a work-submission barrier (preventing
+    /// new submissions) before requesting the platform reset and keep it active
+    /// until `PmAction::Ready` or terminal teardown, without requiring a
+    /// successful DMA drain on paths where DMA quiescence could not be
+    /// confirmed. A subsequent fatal fault before reset escalates under the
+    /// same `reset_id` via `EscalateReset`.
+    HoldPinned(u64),
+    /// Freshly minted reset episode for a deterministic fatal fault raised
+    /// alongside unconfirmed DMA quiescence: report `fault`, keep DMA buffers
+    /// pinned until a platform reset completes, then report
+    /// `PlatformResetDone(reset_id)`, after which the machine enters terminal
+    /// `PmState::Failed(fault)` instead of `Railgated`. The executor must
     /// establish/maintain a work-submission barrier (preventing new
     /// submissions) before requesting the platform reset and keep it active
     /// until `PmAction::Ready` or terminal teardown, without requiring a
     /// successful DMA drain on paths where DMA quiescence could not be
-    /// confirmed. If a quiesced fatal fault arrives before that reset
-    /// completes, `PlatformResetDone(reset_id)` enters terminal
-    /// `PmState::Failed(fatal)` (`PmAction::Abort(fatal)`) instead of
-    /// `Railgated`. If a pin-class or unquiesced fatal fault arrives before
-    /// reset, the machine escalates to `PmState::Pinned` under the same
-    /// `reset_id` (`HoldPinned(reset_id)` or
-    /// `AbortPinned { fault: fatal, reset_id }`).
-    ResetRequired { fault: Fault, reset_id: u32 },
+    /// confirmed.
+    AbortPinned { fault: Fault, reset_id: u64 },
+    /// Freshly minted reset episode after retry budget exhaustion: report the
+    /// fault and request a platform reset; report it with
+    /// `PlatformResetDone(reset_id)`. The executor must establish/maintain a
+    /// work-submission barrier (preventing new submissions) before requesting
+    /// the platform reset and keep it active until `PmAction::Ready` or
+    /// terminal teardown, without requiring a successful DMA drain on paths
+    /// where DMA quiescence could not be confirmed. If a quiesced fatal fault
+    /// arrives before that reset completes, `PlatformResetDone(reset_id)`
+    /// enters terminal `PmState::Failed(fatal)` (`PmAction::Abort(fatal)`)
+    /// instead of `Railgated`. If a pin-class or unquiesced fatal fault
+    /// arrives before reset, the machine escalates to `PmState::Pinned` under
+    /// the same `reset_id` via `EscalateReset { reset_id, fatal }`.
+    ResetRequired { fault: Fault, reset_id: u64 },
+    /// Escalates an already-outstanding platform reset episode (`reset_id` was
+    /// previously issued by `ResetRequired` or `HoldPinned`): do NOT request a
+    /// second platform reset. Keep DMA buffers pinned until
+    /// `PlatformResetDone(reset_id)` completes; if `fatal` is `Some(f)`, report
+    /// `f` and enter terminal `PmState::Failed(f)` when that reset finishes.
+    EscalateReset { reset_id: u64, fatal: Option<Fault> },
     /// Give up; report the fault (no DMA pin obligation). Terminal.
     Abort(Fault),
 }
@@ -425,13 +434,15 @@ pub struct InvalidTransition {
 /// replaying. Each `PowerOff`, `PowerCycle`, `HoldPinned`, `AbortPinned`, and
 /// `ResetRequired` carries an ID from one monotonic sequence so stale or
 /// duplicate completions and reset acknowledgments from earlier episodes are
-/// rejected.
+/// rejected; episode IDs are monotonic non-zero `u64` values that never wrap
+/// (`0` marks permanent counter exhaustion and is never accepted by
+/// `PlatformResetDone`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gv11bPm {
     state: PmState,
     retry_budget: u8,
     retries_left: u8,
-    next_id: u32,
+    next_id: Option<u64>,
 }
 
 impl Gv11bPm {
@@ -441,7 +452,7 @@ impl Gv11bPm {
             state: PmState::Railgated,
             retry_budget,
             retries_left: retry_budget,
-            next_id: 1,
+            next_id: Some(1),
         }
     }
 
@@ -527,7 +538,9 @@ impl Gv11bPm {
             (PmState::Active, PmEvent::GoIdle) => self.enter(PmState::Idle, PmAction::None),
             (PmState::Idle, PmEvent::Busy) => self.enter(PmState::Active, PmAction::None),
             (PmState::Idle, PmEvent::Railgate) => {
-                let op_id = self.alloc_id();
+                let Some(op_id) = self.alloc_id() else {
+                    return Err(invalid);
+                };
                 self.enter(
                     PmState::PoweringOff {
                         op_id,
@@ -552,7 +565,9 @@ impl Gv11bPm {
                     ..
                 },
                 PmEvent::PowerOffDone(id),
-            ) if id == op_id => Ok(self.resolve(pending_pin, pending_fatal, PmState::Railgated)),
+            ) if id != 0 && id == op_id => {
+                Ok(self.resolve(pending_pin, pending_fatal, PmState::Railgated))
+            }
             (
                 PmState::PoweringOff {
                     op_id,
@@ -561,7 +576,7 @@ impl Gv11bPm {
                     pending_replay,
                 },
                 PmEvent::RailgateRefused(id),
-            ) if id == op_id => {
+            ) if id != 0 && id == op_id => {
                 if pending_pin.is_some() || pending_fatal.is_some() {
                     Ok(self.resolve(pending_pin, pending_fatal, PmState::Idle))
                 } else if let Some(replay) = pending_replay {
@@ -578,7 +593,7 @@ impl Gv11bPm {
                     ..
                 },
                 PmEvent::PowerCycleAborted(id),
-            ) if id == op_id && (pending_pin.is_some() || pending_fatal.is_some()) => {
+            ) if id != 0 && id == op_id && (pending_pin.is_some() || pending_fatal.is_some()) => {
                 Ok(self.resolve(pending_pin, pending_fatal, PmState::Railgated))
             }
             (
@@ -595,7 +610,7 @@ impl Gv11bPm {
                     ..
                 },
                 PmEvent::PowerOffFailed(id),
-            ) if id == op_id => {
+            ) if id != 0 && id == op_id => {
                 let pin = pending_pin.unwrap_or(Fault::PowerOffFailed);
                 Ok(self.resolve(Some(pin), pending_fatal, PmState::Railgated))
             }
@@ -611,7 +626,7 @@ impl Gv11bPm {
                     ..
                 },
                 PmEvent::PlatformResetDone(id),
-            ) if id == op_id => {
+            ) if id != 0 && id == op_id => {
                 if let Some(fatal) = pending_fatal {
                     return self.enter(PmState::Failed(fatal), PmAction::Abort(fatal));
                 }
@@ -626,7 +641,10 @@ impl Gv11bPm {
                 PmEvent::RuntimeFault(fault),
             ) if matches!(classify(fault), Recovery::Fatal) => {
                 let action = if fatal_after_reset.is_none() {
-                    PmAction::AbortPinned { fault, reset_id }
+                    PmAction::EscalateReset {
+                        reset_id,
+                        fatal: Some(fault),
+                    }
                 } else {
                     PmAction::None
                 };
@@ -646,7 +664,7 @@ impl Gv11bPm {
                     ..
                 },
                 PmEvent::PlatformResetDone(id),
-            ) if id == reset_id => {
+            ) if id != 0 && id == reset_id => {
                 if let Some(fatal) = fatal_after_reset {
                     return self.enter(PmState::Failed(fatal), PmAction::None);
                 }
@@ -667,9 +685,9 @@ impl Gv11bPm {
                             reset_id,
                             fatal_after_reset: Some(fatal),
                         },
-                        PmAction::AbortPinned {
-                            fault: fatal,
+                        PmAction::EscalateReset {
                             reset_id,
+                            fatal: Some(fatal),
                         },
                     ),
                     (Some(pin_fault), None) => self.enter(
@@ -678,7 +696,10 @@ impl Gv11bPm {
                             reset_id,
                             fatal_after_reset: None,
                         },
-                        PmAction::HoldPinned(reset_id),
+                        PmAction::EscalateReset {
+                            reset_id,
+                            fatal: None,
+                        },
                     ),
                     (None, Some(fatal)) => self.enter(
                         PmState::Exhausted {
@@ -698,7 +719,7 @@ impl Gv11bPm {
                     ..
                 },
                 PmEvent::PlatformResetDone(id),
-            ) if id == reset_id => {
+            ) if id != 0 && id == reset_id => {
                 if let Some(fatal) = fatal_after_reset {
                     return self.enter(PmState::Failed(fatal), PmAction::Abort(fatal));
                 }
@@ -708,10 +729,10 @@ impl Gv11bPm {
         }
     }
 
-    fn alloc_id(&mut self) -> u32 {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-        id
+    fn alloc_id(&mut self) -> Option<u64> {
+        let id = self.next_id?;
+        self.next_id = id.checked_add(1);
+        Some(id)
     }
 
     fn reset_done(&mut self) -> PmAction {
@@ -730,7 +751,7 @@ impl Gv11bPm {
     ) -> PmAction {
         match (pending_pin, pending_fatal) {
             (Some(pin), Some(fatal)) => {
-                let reset_id = self.alloc_id();
+                let reset_id = self.alloc_id().unwrap_or(0);
                 self.state = PmState::Pinned {
                     fault: pin,
                     reset_id,
@@ -742,7 +763,7 @@ impl Gv11bPm {
                 }
             }
             (Some(pin), None) => {
-                let reset_id = self.alloc_id();
+                let reset_id = self.alloc_id().unwrap_or(0);
                 self.state = PmState::Pinned {
                     fault: pin,
                     reset_id,
@@ -788,19 +809,20 @@ impl Gv11bPm {
                 };
                 self.resolve(pin, Some(fault), PmState::Railgated)
             }
-            Recovery::Replay if self.retries_left > 0 => {
-                self.retries_left -= 1;
-                let op_id = self.alloc_id();
-                self.state = PmState::PowerCycling {
-                    op_id,
-                    fault,
-                    pending_pin: None,
-                    pending_fatal: None,
-                };
-                PmAction::PowerCycle(op_id)
-            }
             Recovery::Replay => {
-                let reset_id = self.alloc_id();
+                if self.retries_left > 0 {
+                    if let Some(op_id) = self.alloc_id() {
+                        self.retries_left -= 1;
+                        self.state = PmState::PowerCycling {
+                            op_id,
+                            fault,
+                            pending_pin: None,
+                            pending_fatal: None,
+                        };
+                        return PmAction::PowerCycle(op_id);
+                    }
+                }
+                let reset_id = self.alloc_id().unwrap_or(0);
                 self.state = PmState::Exhausted {
                     fault,
                     reset_id,
@@ -863,7 +885,7 @@ mod tests {
         seen
     }
 
-    fn pinned(action: Result<PmAction, InvalidTransition>) -> u32 {
+    fn pinned(action: Result<PmAction, InvalidTransition>) -> u64 {
         let Ok(PmAction::HoldPinned(id)) = action else {
             panic!("expected HoldPinned, got {action:?}");
         };
@@ -1749,9 +1771,9 @@ mod tests {
 
         assert_eq!(
             pm.step(PmEvent::RuntimeFault(quiesced_fatal)),
-            Ok(PmAction::AbortPinned {
-                fault: quiesced_fatal,
+            Ok(PmAction::EscalateReset {
                 reset_id,
+                fatal: Some(quiesced_fatal),
             })
         );
         assert_eq!(
@@ -1907,7 +1929,7 @@ mod tests {
         assert_eq!(pm.state(), PmState::Active);
     }
 
-    fn enter_exhausted() -> (Gv11bPm, u32, Fault) {
+    fn enter_exhausted() -> (Gv11bPm, u64, Fault) {
         let mut pm = Gv11bPm::new(1);
         boot(&mut pm);
         let PmAction::PowerCycle(op) = pm.step(PmEvent::RuntimeFault(TIMEOUT)).unwrap() else {
@@ -1971,9 +1993,9 @@ mod tests {
             if is_unquiesced(fatal) {
                 assert_eq!(
                     pm.step(PmEvent::RuntimeFault(fatal)),
-                    Ok(PmAction::AbortPinned {
-                        fault: fatal,
-                        reset_id
+                    Ok(PmAction::EscalateReset {
+                        reset_id,
+                        fatal: Some(fatal),
                     })
                 );
                 assert_eq!(
@@ -2052,7 +2074,10 @@ mod tests {
 
         assert_eq!(
             pm.step(PmEvent::RuntimeFault(pin_fault)),
-            Ok(PmAction::HoldPinned(reset_id))
+            Ok(PmAction::EscalateReset {
+                reset_id,
+                fatal: None,
+            })
         );
         assert_eq!(
             pm.state(),
@@ -2095,9 +2120,9 @@ mod tests {
         );
         assert_eq!(
             pm.step(PmEvent::RuntimeFault(pin_fault)),
-            Ok(PmAction::AbortPinned {
-                fault: fatal,
-                reset_id
+            Ok(PmAction::EscalateReset {
+                reset_id,
+                fatal: Some(fatal),
             })
         );
         assert_eq!(
@@ -2130,13 +2155,16 @@ mod tests {
 
         assert_eq!(
             pm.step(PmEvent::RuntimeFault(pin_fault)),
-            Ok(PmAction::HoldPinned(reset_id))
+            Ok(PmAction::EscalateReset {
+                reset_id,
+                fatal: None,
+            })
         );
         assert_eq!(
             pm.step(PmEvent::RuntimeFault(fatal)),
-            Ok(PmAction::AbortPinned {
-                fault: fatal,
-                reset_id
+            Ok(PmAction::EscalateReset {
+                reset_id,
+                fatal: Some(fatal),
             })
         );
         assert_eq!(
@@ -2202,14 +2230,14 @@ mod tests {
         assert_eq!(pm.state(), PmState::Failed(quiesced_bringup));
         assert!(pm.step(PmEvent::PowerOn).is_err());
 
-        // Exhausted + unquiesced Bringup -> AbortPinned preserving reset_id
+        // Exhausted + unquiesced Bringup -> EscalateReset preserving reset_id
         // -> PlatformResetDone(reset_id) -> Failed(fault).
         let (mut pm, reset_id, _) = enter_exhausted();
         assert_eq!(
             pm.step(PmEvent::RuntimeFault(unquiesced_bringup)),
-            Ok(PmAction::AbortPinned {
-                fault: unquiesced_bringup,
+            Ok(PmAction::EscalateReset {
                 reset_id,
+                fatal: Some(unquiesced_bringup),
             })
         );
         assert_eq!(
@@ -2485,5 +2513,125 @@ mod tests {
         let off_state = pm.state();
         assert!(pm.step(PmEvent::PowerCycleAborted(off_op)).is_err());
         assert_eq!(pm.state(), off_state);
+    }
+
+    #[test]
+    fn escalation_reuses_outstanding_reset_without_requesting_second_reset() {
+        let pin_fault = Fault::Acr {
+            err: gv11b_acr::Error::HaltTimeoutUnquiesced(QuiesceFailure::ResetNotAsserted(0)),
+            gr_quiesced: true,
+        };
+        let unquiesced_fatal = Fault::Bringup {
+            err: BringupError::UnalignedWpr,
+            quiesced: false,
+        };
+        let quiesced_fatal = Fault::Bringup {
+            err: BringupError::UnalignedWpr,
+            quiesced: true,
+        };
+
+        // Exhausted + pin-only -> EscalateReset { reset_id, fatal: None }.
+        let (mut pm, reset_id, _) = enter_exhausted();
+        assert_eq!(
+            pm.step(PmEvent::RuntimeFault(pin_fault)),
+            Ok(PmAction::EscalateReset {
+                reset_id,
+                fatal: None,
+            })
+        );
+        // Subsequent fatal from Pinned -> EscalateReset { reset_id, fatal: Some(fatal) }.
+        assert_eq!(
+            pm.step(PmEvent::RuntimeFault(quiesced_fatal)),
+            Ok(PmAction::EscalateReset {
+                reset_id,
+                fatal: Some(quiesced_fatal),
+            })
+        );
+        assert_eq!(
+            pm.step(PmEvent::PlatformResetDone(reset_id)),
+            Ok(PmAction::None)
+        );
+        assert_eq!(pm.state(), PmState::Failed(quiesced_fatal));
+
+        // Exhausted + unquiesced fatal -> EscalateReset { reset_id, fatal: Some(fatal) }.
+        let (mut pm, reset_id, _) = enter_exhausted();
+        assert_eq!(
+            pm.step(PmEvent::RuntimeFault(unquiesced_fatal)),
+            Ok(PmAction::EscalateReset {
+                reset_id,
+                fatal: Some(unquiesced_fatal),
+            })
+        );
+        assert_eq!(
+            pm.step(PmEvent::PlatformResetDone(reset_id)),
+            Ok(PmAction::None)
+        );
+        assert_eq!(pm.state(), PmState::Failed(unquiesced_fatal));
+    }
+
+    #[test]
+    fn episode_id_exhaustion_never_wraps_or_accepts_zero_reset() {
+        // u64::MAX is minted once for Railgate, then subsequent Railgate fails
+        // cleanly and an unquiesced fault enters Pinned { reset_id: 0, .. }
+        // rejecting both PlatformResetDone(0) and PlatformResetDone(1).
+        let mut pm = Gv11bPm::new(1);
+        pm.next_id = Some(u64::MAX);
+        boot(&mut pm);
+        assert_eq!(pm.step(PmEvent::GoIdle), Ok(PmAction::None));
+        assert_eq!(pm.step(PmEvent::Railgate), Ok(PmAction::PowerOff(u64::MAX)));
+        assert_eq!(pm.next_id, None);
+        assert_eq!(pm.step(PmEvent::PowerOffDone(u64::MAX)), Ok(PmAction::None));
+        boot(&mut pm);
+
+        assert_eq!(pm.step(PmEvent::GoIdle), Ok(PmAction::None));
+        let err = pm.step(PmEvent::Railgate).unwrap_err();
+        assert_eq!(err.state, PmState::Idle);
+        assert_eq!(pm.state(), PmState::Idle);
+
+        assert_eq!(
+            pm.step(PmEvent::RuntimeFault(TIMEOUT_UNQUIESCED)),
+            Ok(PmAction::HoldPinned(0))
+        );
+        assert_eq!(
+            pm.state(),
+            PmState::Pinned {
+                fault: TIMEOUT_UNQUIESCED,
+                reset_id: 0,
+                fatal_after_reset: None,
+            }
+        );
+        assert!(pm.step(PmEvent::PlatformResetDone(0)).is_err());
+        assert!(pm.step(PmEvent::PlatformResetDone(1)).is_err());
+        assert!(pm.step(PmEvent::PlatformResetDone(u64::MAX)).is_err());
+        assert!(pm.step(PmEvent::PowerOn).is_err());
+
+        // Exhausted counter also prevents minting a wrapped PowerCycle op_id.
+        let mut pm = Gv11bPm::new(2);
+        pm.next_id = Some(u64::MAX);
+        boot(&mut pm);
+        assert_eq!(
+            pm.step(PmEvent::RuntimeFault(TIMEOUT)),
+            Ok(PmAction::PowerCycle(u64::MAX))
+        );
+        assert_eq!(pm.next_id, None);
+        assert_eq!(pm.step(PmEvent::PowerOffDone(u64::MAX)), Ok(PmAction::None));
+        boot(&mut pm);
+        assert_eq!(
+            pm.step(PmEvent::RuntimeFault(TIMEOUT)),
+            Ok(PmAction::ResetRequired {
+                fault: TIMEOUT,
+                reset_id: 0,
+            })
+        );
+        assert_eq!(
+            pm.state(),
+            PmState::Exhausted {
+                fault: TIMEOUT,
+                reset_id: 0,
+                fatal_after_reset: None,
+            }
+        );
+        assert!(pm.step(PmEvent::PlatformResetDone(0)).is_err());
+        assert!(pm.step(PmEvent::PlatformResetDone(1)).is_err());
     }
 }

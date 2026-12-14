@@ -39,10 +39,9 @@ static inline void nv_rs_mock_run_pending_works(void)
     } while (ran);
 }
 
-static inline void nv_rs_mock_fire_genpd_off(struct device *dev)
+static inline void nv_rs_mock_fire_genpd_off(struct generic_pm_domain *genpd)
 {
-    if (dev && dev->mock_genpd_nb && dev->mock_genpd_nb->notifier_call)
-        dev->mock_genpd_nb->notifier_call(dev->mock_genpd_nb, GENPD_NOTIFY_OFF, dev);
+    nv_rs_mock_genpd_notify_all(genpd, GENPD_NOTIFY_OFF);
     nv_rs_mock_run_pending_works();
 }
 
@@ -580,12 +579,11 @@ static void test_cold_bringup(struct platform_device *pdev, struct clk *c_gpu,
                pdev->dev.mock_dev_refs == dev_refs_base);
     }
 
-    /* Genpd-backed device (pm_domain != NULL, no rst_gpu): failed domain power-off retains
-     * published bring-up DMA and keeps the genpd watch armed across detach; post-detach
-     * GENPD_NOTIFY_OFF reclaims all 5 buffers without rebinding, and rebind >= 3 while
-     * awaiting stop returns -EBUSY without overlapping FB/ACR bring-up. */
+    /* Genpd-backed device (pm_domain != NULL, no rst_gpu): owns a virtual pd_dev on genpd
+     * so platform_remove's pdev->dev.pm_domain detachment cannot break post-detach GENPD_NOTIFY_OFF
+     * or domain notifier removal; rebind >= 3 while awaiting stop returns -EBUSY. */
     {
-        int dummy_genpd = 1;
+        struct generic_pm_domain dummy_genpd = { 0 };
         int dev_refs_base = pdev->dev.mock_dev_refs;
         struct reset_control *saved_rst = pdev->rst_gpu;
 
@@ -593,14 +591,19 @@ static void test_cold_bringup(struct platform_device *pdev, struct clk *c_gpu,
         pdev->dev.pm_domain = &dummy_genpd;
         pdev->dev.mock_pm_stay_active = false;
 
-        /* Unconfirmed genpd power-off retains all 5 buffers and leaves genpd watch active. */
+        /* Unconfirmed genpd power-off retains all 5 buffers and keeps pd_dev notifier armed. */
         tegra_gv11b_bringup = 5U;
         bringup_reset_mocks(pdev, true, true);
-        pdev->dev.mock_genpd_poweroff_fail = true;
+        dummy_genpd.mock_poweroff_fail = true;
         assert(nv_rs_platform_probe(pdev) == 0);
-        assert(pdev->dev.mock_genpd_nb != NULL);
+        assert(dummy_genpd.power_notifiers != NULL && dummy_genpd.attached_devs == 1U &&
+               nv_rs_mock_pd_devs_live == 1);
         nv_rs_platform_remove(pdev);
-        assert(pdev->dev.mock_genpd_nb != NULL);
+        /* Simulate Linux platform_remove -> dev_pm_domain_detach clearing pdev->dev.pm_domain. */
+        pdev->dev.pm_domain = NULL;
+        assert(dev_pm_genpd_remove_notifier(&pdev->dev) == -EINVAL);
+        assert(dummy_genpd.power_notifiers != NULL && dummy_genpd.attached_devs == 1U &&
+               nv_rs_mock_pd_devs_live == 1);
         assert(pm_runtime_status_suspended(&pdev->dev));
         assert(!nv_rs_mock_gpu_in_use && !pdev->dev.pm_enabled);
         assert(nv_rs_mock_recs_live == 5 && nv_rs_mock_module_refs == 5 &&
@@ -610,45 +613,55 @@ static void test_cold_bringup(struct platform_device *pdev, struct clk *c_gpu,
                pdev->dev.mock_dma[5].live);
 
         /* Rebind at levels 3 and 5 while GENPD_NOTIFY_OFF has not fired returns -EBUSY. */
+        pdev->dev.pm_domain = &dummy_genpd;
         tegra_gv11b_bringup = 3U;
         assert(nv_rs_platform_probe(pdev) == -EBUSY);
+        pdev->dev.pm_domain = NULL;
         assert(nv_rs_mock_bringup.fb_calls == 1);
-        assert(pdev->dev.mock_genpd_nb != NULL);
+        assert(dummy_genpd.power_notifiers != NULL && nv_rs_mock_pd_devs_live == 1);
         assert(nv_rs_mock_recs_live == 5 && nv_rs_mock_module_refs == 5 &&
                pdev->dev.mock_dev_refs == dev_refs_base + 6);
 
+        pdev->dev.pm_domain = &dummy_genpd;
         tegra_gv11b_bringup = 5U;
         assert(nv_rs_platform_probe(pdev) == -EBUSY);
+        pdev->dev.pm_domain = NULL;
         assert(nv_rs_mock_bringup.fb_calls == 1);
 
         /* Level <= 2 remains allowed while awaiting stop. */
+        pdev->dev.pm_domain = &dummy_genpd;
         tegra_gv11b_bringup = 2U;
         assert(nv_rs_platform_probe(pdev) == 0);
         nv_rs_platform_remove(pdev);
-        assert(pdev->dev.mock_genpd_nb != NULL);
+        pdev->dev.pm_domain = NULL;
+        assert(dummy_genpd.power_notifiers != NULL && nv_rs_mock_pd_devs_live == 1);
         assert(nv_rs_mock_recs_live == 5 && nv_rs_mock_module_refs == 5 &&
                pdev->dev.mock_dev_refs == dev_refs_base + 6);
 
-        /* Post-detach GENPD_NOTIFY_OFF without rebinding reclaims all 5 buffers and unregisters. */
-        pdev->dev.mock_genpd_poweroff_fail = false;
-        nv_rs_mock_fire_genpd_off(&pdev->dev);
-        assert(pdev->dev.mock_genpd_nb == NULL);
+        /* Post-detach GENPD_NOTIFY_OFF delivered via domain chain with pdev->dev detached
+         * reclaims all 5 buffers, unlinks domain notifier, and tears down pd_dev before unregister. */
+        dummy_genpd.mock_poweroff_fail = false;
+        nv_rs_mock_fire_genpd_off(&dummy_genpd);
+        assert(dummy_genpd.power_notifiers == NULL && dummy_genpd.attached_devs == 0U &&
+               nv_rs_mock_pd_devs_live == 0);
         assert(nv_rs_mock_recs_live == 0 && nv_rs_mock_module_refs == 0 &&
                pdev->dev.mock_dev_refs == dev_refs_base);
         assert(pdev->dev.mock_dma_allocs == pdev->dev.mock_dma_frees);
 
         /* Re-test unconfirmed power-off reclaimed synchronously on subsequent probe before resume
-         * when GENPD_NOTIFY_OFF fired while detached but before reclaim_work ran. */
+         * when GENPD_NOTIFY_OFF fired on domain chain while detached before reclaim_work ran. */
+        pdev->dev.pm_domain = &dummy_genpd;
         tegra_gv11b_bringup = 5U;
         bringup_reset_mocks(pdev, true, true);
-        pdev->dev.mock_genpd_poweroff_fail = true;
+        dummy_genpd.mock_poweroff_fail = true;
         assert(nv_rs_platform_probe(pdev) == 0);
         nv_rs_platform_remove(pdev);
-        assert(pdev->dev.mock_genpd_nb != NULL && nv_rs_mock_recs_live == 5);
-        pdev->dev.mock_genpd_poweroff_fail = false;
-        assert(pdev->dev.mock_genpd_nb->notifier_call(
-                   pdev->dev.mock_genpd_nb, GENPD_NOTIFY_OFF, &pdev->dev) == NOTIFY_OK);
+        pdev->dev.pm_domain = NULL;
+        assert(dummy_genpd.power_notifiers != NULL && nv_rs_mock_recs_live == 5);
+        dummy_genpd.mock_poweroff_fail = false;
+        nv_rs_mock_genpd_notify_all(&dummy_genpd, GENPD_NOTIFY_OFF);
         assert(nv_rs_mock_recs_live == 5);
+        pdev->dev.pm_domain = &dummy_genpd;
         nv_rs_mock_bringup.fb_calls = 0;
         nv_rs_mock_bringup.acr_calls = 0;
         nv_rs_mock_bringup.gr_calls = 0;
@@ -656,10 +669,30 @@ static void test_cold_bringup(struct platform_device *pdev, struct clk *c_gpu,
         assert(nv_rs_mock_bringup.fb_calls == 1 && nv_rs_mock_bringup.acr_calls == 1 &&
                nv_rs_mock_bringup.gr_calls == 1);
         nv_rs_platform_remove(pdev);
-        assert(pdev->dev.mock_genpd_nb == NULL);
+        assert(dummy_genpd.power_notifiers == NULL && dummy_genpd.attached_devs == 0U &&
+               nv_rs_mock_pd_devs_live == 0);
         assert(nv_rs_mock_recs_live == 0 && nv_rs_mock_module_refs == 0 &&
                pdev->dev.mock_dev_refs == dev_refs_base);
         assert(pdev->dev.mock_dma_allocs == pdev->dev.mock_dma_frees);
+
+        /* If dev_pm_genpd_remove_notifier fails, keep watch active/allocated (no dangling chain UAF)
+         * until removal succeeds on a subsequent unregister. */
+        tegra_gv11b_bringup = 2U;
+        bringup_reset_mocks(pdev, true, true);
+        dummy_genpd.mock_remove_fail = -EINVAL;
+        assert(nv_rs_platform_probe(pdev) == 0);
+        nv_rs_platform_remove(pdev);
+        assert(dummy_genpd.power_notifiers != NULL && dummy_genpd.attached_devs == 1U &&
+               nv_rs_mock_pd_devs_live == 1 && nv_rs_mock_watches_live >= 1);
+        nv_rs_platform_driver_unregister();
+        assert(dummy_genpd.power_notifiers != NULL && dummy_genpd.attached_devs == 1U &&
+               nv_rs_mock_pd_devs_live == 1 && nv_rs_mock_watches_live >= 1);
+        dummy_genpd.mock_remove_fail = 0;
+        nv_rs_platform_driver_unregister();
+        assert(dummy_genpd.power_notifiers == NULL && dummy_genpd.attached_devs == 0U &&
+               nv_rs_mock_pd_devs_live == 0 && nv_rs_mock_watches_live == 0 &&
+               pdev->dev.mock_dev_refs == dev_refs_base);
+        assert(nv_rs_platform_driver_register() == 0);
 
         /* Direct-reset overlap gate: retained DMA blocks bringup >= 3 while reset fails,
          * and fresh bringup=5 reclaims & succeeds once reset assertion works. */
@@ -746,18 +779,19 @@ static void test_cold_bringup(struct platform_device *pdev, struct clk *c_gpu,
     /* Genpd-backed device without rst_gpu refuses bringup >= 3 when genpd notifier registration
      * fails, while bringup <= 2 still succeeds and tears down cleanly. */
     {
-        int dummy_genpd = 1;
+        struct generic_pm_domain dummy_genpd = { .mock_add_fail = -ENOMEM };
         int dev_refs_base = pdev->dev.mock_dev_refs;
         unsigned int lvl;
 
         pdev->dev.pm_domain = &dummy_genpd;
-        pdev->dev.mock_genpd_add_fail = -ENOMEM;
 
         for (lvl = 3U; lvl <= 5U; lvl += 2U) {
             tegra_gv11b_bringup = lvl;
             bringup_reset_mocks(pdev, true, true);
             assert(nv_rs_platform_probe(pdev) == -ENOMEM);
             assert(nv_rs_mock_bringup.fb_calls == 0);
+            assert(dummy_genpd.power_notifiers == NULL && dummy_genpd.attached_devs == 0U &&
+                   nv_rs_mock_pd_devs_live == 0);
             bringup_assert_rolled_back(pdev, c_gpu, rst, 0);
             assert(nv_rs_mock_recs_live == 0 && nv_rs_mock_module_refs == 0 &&
                    pdev->dev.mock_dev_refs == dev_refs_base);
@@ -774,7 +808,6 @@ static void test_cold_bringup(struct platform_device *pdev, struct clk *c_gpu,
         assert(nv_rs_mock_recs_live == 0 && nv_rs_mock_module_refs == 0 &&
                pdev->dev.mock_dev_refs == dev_refs_base);
 
-        pdev->dev.mock_genpd_add_fail = 0;
         pdev->dev.pm_domain = NULL;
     }
 
@@ -1097,7 +1130,7 @@ int main(void) {
 
     /* Tegra genpd (pm_domain != NULL) owns GPU reset via MRQ_PG; direct reset_control is skipped. */
     {
-        int dummy_genpd = 1;
+        struct generic_pm_domain dummy_genpd = { 0 };
         bar0[0] = 0x15b000a2U;
         bar0[0xa00 / 4] = 0x15b000a2U;
         pdev.dev.pm_domain = &dummy_genpd;
@@ -1357,7 +1390,7 @@ int main(void) {
         /* Persistent BAR2 unbind failure + unconfirmed power-off: no MMIO after pm_runtime_disable,
          * and coherent DMA record is retained cleanly until suspend confirms DMA stop. */
         {
-            int dummy_genpd = 1;
+            struct generic_pm_domain dummy_genpd = { 0 };
             pdev.dev.pm_domain = &dummy_genpd;
             pdev.dev.mock_pm_stay_active = true;
             tegra_gv11b_bringup = 2U;
@@ -1386,7 +1419,7 @@ int main(void) {
         /* A block retained after an unbind failure with unconfirmed suspension stays pinned across a
          * reprobe that fails before writing BAR2, until runtime suspend or reset confirms the stop. */
         {
-            int dummy_genpd = 1;
+            struct generic_pm_domain dummy_genpd = { 0 };
             pdev.dev.pm_domain = &dummy_genpd;
             pdev.dev.mock_pm_stay_active = true;
             tegra_gv11b_bringup = 2U;
@@ -1435,7 +1468,7 @@ int main(void) {
         /* More retained blocks than a fixed table would hold each keep their record and a module
          * reference, so unload is refused until a confirmed stop releases them all. */
         {
-            int dummy_genpd = 1;
+            struct generic_pm_domain dummy_genpd = { 0 };
             unsigned int n;
 
             pdev.dev.pm_domain = &dummy_genpd;
@@ -1462,7 +1495,7 @@ int main(void) {
         /* A block first retained while the module exits cannot pin the module: the final sweep keeps
          * it pinned with its device reference and drops only the record. Runs last: it leaks by design. */
         {
-            int dummy_genpd = 1;
+            struct generic_pm_domain dummy_genpd = { 0 };
 
             pdev.dev.pm_domain = &dummy_genpd;
             pdev.dev.mock_pm_stay_active = true;
@@ -1493,7 +1526,7 @@ int main(void) {
 
     nv_rs_platform_driver_unregister();
     assert(nv_rs_mock_plat_registered == 0);
-    assert(nv_rs_mock_watches_live == 0);
+    assert(nv_rs_mock_watches_live == 0 && nv_rs_mock_pd_devs_live == 0);
     test_platform_hwmon_live_poll();
     test_platform_io_vma_revocation();
     printf("platform_driver.c host fixture: PASS\n");

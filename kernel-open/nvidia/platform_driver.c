@@ -2,9 +2,11 @@
 /* Opt-in Tegra194 internal GV11B (0x15b, nvidia,gv11b) platform driver shim. */
 #ifdef NV_RS_PLATFORM_HOST_FIXTURE
 #include <limits.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 typedef int32_t s32;
@@ -94,6 +96,7 @@ typedef struct { int counter; } atomic_t;
 static inline int atomic_read(const atomic_t *v) { return v->counter; }
 static inline void atomic_set(atomic_t *v, int i) { v->counter = i; }
 static inline void atomic_inc(atomic_t *v) { v->counter++; }
+static inline int atomic_inc_return(atomic_t *v) { return ++v->counter; }
 #ifndef smp_mb
 #define smp_mb() ((void)0)
 #endif
@@ -222,6 +225,11 @@ struct device {
     bool mock_genpd_poweroff_fail;
     int mock_genpd_add_fail;
     struct notifier_block *mock_genpd_nb;
+    void (*release)(struct device *dev);
+    bool mock_registered;
+    bool mock_pm_suspended;
+    int mock_refcount;
+    char mock_name[32];
     int mock_dev_refs;
     void *pm_domain;
     void *mock_inst_cpu;
@@ -236,16 +244,72 @@ struct device {
     int mock_dma_allocs;
     int mock_dma_frees;
 };
+struct generic_pm_domain {
+    struct notifier_block *power_notifiers;
+    bool mock_poweroff_fail;
+    int mock_add_fail;
+    int mock_remove_fail;
+    int mock_add_device_fail;
+    unsigned int attached_devs;
+};
+static int nv_rs_mock_pd_devs_live;
+static inline struct generic_pm_domain *pd_to_genpd(void *pd)
+{
+    return (struct generic_pm_domain *)pd;
+}
+static inline void device_initialize(struct device *dev)
+{
+    if (dev) {
+        dev->mock_refcount = 1;
+        dev->mock_registered = false;
+    }
+}
+static inline int dev_set_name(struct device *dev, const char *fmt, ...)
+{
+    va_list ap;
+
+    if (!dev || !fmt)
+        return -EINVAL;
+    va_start(ap, fmt);
+    vsnprintf(dev->mock_name, sizeof(dev->mock_name), fmt, ap);
+    va_end(ap);
+    return 0;
+}
+static inline int device_add(struct device *dev)
+{
+    if (!dev)
+        return -EINVAL;
+    dev->mock_registered = true;
+    nv_rs_mock_pd_devs_live++;
+    return 0;
+}
 static inline struct device *get_device(struct device *dev)
 {
-    if (dev)
+    if (dev) {
         dev->mock_dev_refs++;
+        dev->mock_refcount++;
+    }
     return dev;
 }
 static inline void put_device(struct device *dev)
 {
-    if (dev && dev->mock_dev_refs > 0)
+    if (!dev)
+        return;
+    if (dev->mock_dev_refs > 0)
         dev->mock_dev_refs--;
+    if (dev->release && dev->mock_refcount > 0 && --dev->mock_refcount == 0)
+        dev->release(dev);
+}
+static inline void device_unregister(struct device *dev)
+{
+    if (!dev)
+        return;
+    if (dev->mock_registered) {
+        dev->mock_registered = false;
+        if (nv_rs_mock_pd_devs_live > 0)
+            nv_rs_mock_pd_devs_live--;
+        put_device(dev);
+    }
 }
 static void nv_rs_mock_record_dma_free(struct device *dev);
 enum dev_dma_attr { DEV_DMA_NOT_SUPPORTED, DEV_DMA_NON_COHERENT, DEV_DMA_COHERENT };
@@ -699,13 +763,33 @@ static inline int reset_control_assert(struct reset_control *r)
         r->deasserted = 0;
     return 0;
 }
+static inline void pm_runtime_set_suspended(struct device *dev)
+{
+    if (dev) {
+        dev->mock_pm_suspended = true;
+        dev->pm_usage = 0;
+    }
+}
 static inline void pm_runtime_enable(struct device *dev) { dev->pm_enabled = true; }
 static inline void pm_runtime_disable(struct device *dev) { dev->pm_enabled = false; }
+static inline void nv_rs_mock_genpd_notify_all(struct generic_pm_domain *genpd, unsigned long action)
+{
+    struct notifier_block *nb;
+
+    if (!genpd)
+        return;
+    for (nb = genpd->power_notifiers; nb != NULL; nb = nb->next) {
+        if (nb->notifier_call)
+            nb->notifier_call(nb, action, NULL);
+    }
+}
 static inline int pm_runtime_resume_and_get(struct device *dev)
 {
-    if (dev->pm_usage == 0 && dev->pm_domain && dev->mock_genpd_nb && dev->mock_genpd_nb->notifier_call) {
-        dev->mock_genpd_nb->notifier_call(dev->mock_genpd_nb, GENPD_NOTIFY_PRE_ON, dev);
-        dev->mock_genpd_nb->notifier_call(dev->mock_genpd_nb, GENPD_NOTIFY_ON, dev);
+    if (dev->pm_usage == 0 && dev->pm_domain) {
+        struct generic_pm_domain *genpd = pd_to_genpd(dev->pm_domain);
+
+        nv_rs_mock_genpd_notify_all(genpd, GENPD_NOTIFY_PRE_ON);
+        nv_rs_mock_genpd_notify_all(genpd, GENPD_NOTIFY_ON);
     }
     dev->pm_usage++;
     return 0;
@@ -714,10 +798,11 @@ static inline void pm_runtime_put_sync(struct device *dev)
 {
     if (dev->pm_usage > 0) {
         dev->pm_usage--;
-        if (dev->pm_usage == 0 && !dev->mock_pm_stay_active &&
-            dev->pm_domain && !dev->mock_genpd_poweroff_fail &&
-            dev->mock_genpd_nb && dev->mock_genpd_nb->notifier_call) {
-            dev->mock_genpd_nb->notifier_call(dev->mock_genpd_nb, GENPD_NOTIFY_OFF, dev);
+        if (dev->pm_usage == 0 && !dev->mock_pm_stay_active && dev->pm_domain) {
+            struct generic_pm_domain *genpd = pd_to_genpd(dev->pm_domain);
+
+            if (!dev->mock_genpd_poweroff_fail && !genpd->mock_poweroff_fail)
+                nv_rs_mock_genpd_notify_all(genpd, GENPD_NOTIFY_OFF);
         }
     }
 }
@@ -725,21 +810,67 @@ static inline bool pm_runtime_status_suspended(struct device *dev)
 {
     return dev && dev->pm_usage == 0 && !dev->mock_pm_stay_active;
 }
+static inline int pm_genpd_add_device(struct generic_pm_domain *genpd, struct device *dev)
+{
+    if (!genpd || !dev || dev->pm_domain)
+        return -EINVAL;
+    if (genpd->mock_add_device_fail < 0)
+        return genpd->mock_add_device_fail;
+    dev->pm_domain = genpd;
+    genpd->attached_devs++;
+    return 0;
+}
+static inline int pm_genpd_remove_device(struct device *dev)
+{
+    struct generic_pm_domain *genpd;
+
+    if (!dev || !dev->pm_domain)
+        return -EINVAL;
+    genpd = pd_to_genpd(dev->pm_domain);
+    if (genpd->attached_devs > 0)
+        genpd->attached_devs--;
+    dev->pm_domain = NULL;
+    return 0;
+}
 static inline int dev_pm_genpd_add_notifier(struct device *dev, struct notifier_block *nb)
 {
+    struct generic_pm_domain *genpd;
+
     if (!dev || !dev->pm_domain || !nb)
         return -EINVAL;
     if (dev->mock_genpd_add_fail < 0)
         return dev->mock_genpd_add_fail;
+    genpd = pd_to_genpd(dev->pm_domain);
+    if (genpd->mock_add_fail < 0)
+        return genpd->mock_add_fail;
     if (dev->mock_genpd_nb)
         return -EBUSY;
+    nb->next = genpd->power_notifiers;
+    genpd->power_notifiers = nb;
     dev->mock_genpd_nb = nb;
     return 0;
 }
-static inline void dev_pm_genpd_remove_notifier(struct device *dev)
+static inline int dev_pm_genpd_remove_notifier(struct device *dev)
 {
-    if (dev)
-        dev->mock_genpd_nb = NULL;
+    struct generic_pm_domain *genpd;
+    struct notifier_block **link;
+
+    if (!dev || !dev->pm_domain || !dev->mock_genpd_nb)
+        return -EINVAL;
+    genpd = pd_to_genpd(dev->pm_domain);
+    if (genpd->mock_remove_fail < 0)
+        return genpd->mock_remove_fail;
+    link = &genpd->power_notifiers;
+    while (*link) {
+        if (*link == dev->mock_genpd_nb) {
+            *link = (*link)->next;
+            dev->mock_genpd_nb->next = NULL;
+            dev->mock_genpd_nb = NULL;
+            return 0;
+        }
+        link = &(*link)->next;
+    }
+    return -ENOENT;
 }
 static inline int platform_get_irq(struct platform_device *pdev, unsigned int num)
 {
@@ -1029,16 +1160,17 @@ struct nv_rs_retained_inst {
     bool module_ref;
 };
 
-/* Per-device genpd OFF watch; outlives detach when retained DMA still awaits power-off. */
+/* Per-device genpd OFF watch; owns a virtual pd_dev so detach of pdev->dev cannot drop it. */
 struct nv_rs_genpd_watch {
     struct nv_rs_genpd_watch *next;
     struct device *dev_key;       /* lookup key (non-owning when !active) */
     struct device *dev;           /* get_device() ref held ONLY while active */
+    struct device *pd_dev;        /* virtual device attached to genpd while active */
     struct notifier_block nb;
     struct work_struct reclaim_work;
     atomic_t bound;               /* 1 while owned by a probed nv_rs_platform_gpu */
     atomic_t off_confirmed;       /* 1 once GENPD_NOTIFY_OFF observed */
-    bool active;                  /* true while registered with dev_pm_genpd_add_notifier */
+    bool active;                  /* true while notifier attached to pd_dev */
 };
 
 struct nv_rs_platform_gpu {
@@ -1133,8 +1265,16 @@ static int nv_rs_mock_recs_live;
 static struct nv_rs_genpd_watch nv_rs_mock_watch_pool[NV_RS_MOCK_WATCH_POOL];
 static bool nv_rs_mock_watch_used[NV_RS_MOCK_WATCH_POOL];
 static int nv_rs_mock_watches_live;
-_Static_assert(sizeof(struct nv_rs_genpd_watch) != sizeof(struct nv_rs_retained_inst),
-               "host fixture pool allocator distinguishes watch and retained records by size");
+#define NV_RS_MOCK_PD_DEV_POOL 8U
+static struct device nv_rs_mock_pd_dev_pool[NV_RS_MOCK_PD_DEV_POOL];
+static bool nv_rs_mock_pd_dev_used[NV_RS_MOCK_PD_DEV_POOL];
+_Static_assert(sizeof(struct nv_rs_genpd_watch) != sizeof(struct nv_rs_retained_inst) &&
+               sizeof(struct device) != sizeof(struct nv_rs_retained_inst) &&
+               sizeof(struct device) != sizeof(struct nv_rs_genpd_watch) &&
+               sizeof(struct nv_rs_platform_gpu) != sizeof(struct device) &&
+               sizeof(struct nv_rs_platform_gpu) != sizeof(struct nv_rs_genpd_watch) &&
+               sizeof(struct nv_rs_platform_gpu) != sizeof(struct nv_rs_retained_inst),
+               "host fixture pool allocator distinguishes structs by size");
 static void *nv_rs_mock_alloc(size_t sz)
 {
     unsigned char *p = (unsigned char *)&nv_rs_mock_gpu_slot;
@@ -1158,6 +1298,16 @@ static void *nv_rs_mock_alloc(size_t sz)
                 nv_rs_mock_watch_used[i] = true;
                 nv_rs_mock_watches_live++;
                 return &nv_rs_mock_watch_pool[i];
+            }
+        }
+        return NULL;
+    }
+    if (sz == sizeof(struct device)) {
+        for (i = 0; i < NV_RS_MOCK_PD_DEV_POOL; i++) {
+            if (!nv_rs_mock_pd_dev_used[i]) {
+                memset(&nv_rs_mock_pd_dev_pool[i], 0, sizeof(nv_rs_mock_pd_dev_pool[i]));
+                nv_rs_mock_pd_dev_used[i] = true;
+                return &nv_rs_mock_pd_dev_pool[i];
             }
         }
         return NULL;
@@ -1186,6 +1336,10 @@ static void nv_rs_mock_free(void *p)
             nv_rs_mock_watch_used[i] = false;
             nv_rs_mock_watches_live--;
         }
+    }
+    for (i = 0; i < NV_RS_MOCK_PD_DEV_POOL; i++) {
+        if (p == &nv_rs_mock_pd_dev_pool[i] && nv_rs_mock_pd_dev_used[i])
+            nv_rs_mock_pd_dev_used[i] = false;
     }
 }
 #endif
@@ -1352,6 +1506,40 @@ static void nv_rs_platform_reclaim_retained_for(struct device *dev, bool force_s
 
 static void nv_rs_platform_free_bringup_dma(struct nv_rs_platform_gpu *g, bool stop_confirmed);
 
+static bool nv_rs_platform_genpd_watch_detach_notifier(struct nv_rs_genpd_watch *w)
+{
+    if (!w || !w->active)
+        return true;
+#if defined(CONFIG_PM_GENERIC_DOMAINS) || defined(NV_RS_PLATFORM_HOST_FIXTURE)
+    {
+        int ret = dev_pm_genpd_remove_notifier(w->pd_dev);
+
+        if (ret != 0) {
+            dev_warn(w->dev ? w->dev : w->pd_dev,
+                     "nvidia_rs: GV11B dev_pm_genpd_remove_notifier failed (%d); keeping genpd watch pinned\n",
+                     ret);
+            return false;
+        }
+        pm_genpd_remove_device(w->pd_dev);
+        pm_runtime_disable(w->pd_dev);
+        device_unregister(w->pd_dev);
+        w->pd_dev = NULL;
+        w->active = false;
+        return true;
+    }
+#else
+    return true;
+#endif
+}
+
+#if defined(CONFIG_PM_GENERIC_DOMAINS) || defined(NV_RS_PLATFORM_HOST_FIXTURE)
+static atomic_t nv_rs_genpd_watch_seq;
+
+static void nv_rs_genpd_pd_dev_release(struct device *dev)
+{
+    kfree(dev);
+}
+
 static int nv_rs_platform_genpd_notify(struct notifier_block *nb, unsigned long action, void *data)
 {
     struct nv_rs_genpd_watch *w = container_of(nb, struct nv_rs_genpd_watch, nb);
@@ -1371,26 +1559,28 @@ static int nv_rs_platform_genpd_notify(struct notifier_block *nb, unsigned long 
 static void nv_rs_platform_genpd_reclaim_work(struct work_struct *work)
 {
     struct nv_rs_genpd_watch *w = container_of(work, struct nv_rs_genpd_watch, reclaim_work);
-    struct device *dev;
+    struct device *drop_dev = NULL;
 
     mutex_lock(&nv_rs_genpd_watch_lock);
     if (!w->active || atomic_read(&w->bound) != 0 || atomic_read(&w->off_confirmed) == 0) {
         mutex_unlock(&nv_rs_genpd_watch_lock);
         return;
     }
-    dev_pm_genpd_remove_notifier(w->dev);
     nv_rs_platform_reclaim_retained_for(w->dev, true);
-    dev = w->dev;
-    w->dev = NULL;
-    w->active = false;
+    if (nv_rs_platform_genpd_watch_detach_notifier(w)) {
+        drop_dev = w->dev;
+        w->dev = NULL;
+    }
     mutex_unlock(&nv_rs_genpd_watch_lock);
-    put_device(dev);
+    if (drop_dev)
+        put_device(drop_dev);
 }
 
 static int nv_rs_platform_genpd_watch_attach(struct nv_rs_platform_gpu *g)
 {
     struct device *dev = &g->pdev->dev;
     struct nv_rs_genpd_watch *w;
+    struct device *pd_dev;
     int err;
 
     mutex_lock(&nv_rs_genpd_watch_lock);
@@ -1423,12 +1613,49 @@ static int nv_rs_platform_genpd_watch_attach(struct nv_rs_platform_gpu *g)
         }
     } else {
         atomic_set(&w->off_confirmed, 0);
-        err = dev_pm_genpd_add_notifier(dev, &w->nb);
-        if (err != 0) {
+        pd_dev = kzalloc(sizeof(*pd_dev), GFP_KERNEL);
+        if (!pd_dev) {
+            atomic_set(&w->bound, 0);
+            mutex_unlock(&nv_rs_genpd_watch_lock);
+            return -ENOMEM;
+        }
+        device_initialize(pd_dev);
+        pd_dev->release = nv_rs_genpd_pd_dev_release;
+        err = dev_set_name(pd_dev, "nv_rs_genpd_%u",
+                           (unsigned int)atomic_inc_return(&nv_rs_genpd_watch_seq));
+        if (err < 0) {
+            put_device(pd_dev);
             atomic_set(&w->bound, 0);
             mutex_unlock(&nv_rs_genpd_watch_lock);
             return err;
         }
+        err = device_add(pd_dev);
+        if (err < 0) {
+            put_device(pd_dev);
+            atomic_set(&w->bound, 0);
+            mutex_unlock(&nv_rs_genpd_watch_lock);
+            return err;
+        }
+        pm_runtime_set_suspended(pd_dev);
+        pm_runtime_enable(pd_dev);
+        err = pm_genpd_add_device(pd_to_genpd(dev->pm_domain), pd_dev);
+        if (err != 0) {
+            pm_runtime_disable(pd_dev);
+            device_unregister(pd_dev);
+            atomic_set(&w->bound, 0);
+            mutex_unlock(&nv_rs_genpd_watch_lock);
+            return err;
+        }
+        err = dev_pm_genpd_add_notifier(pd_dev, &w->nb);
+        if (err != 0) {
+            pm_genpd_remove_device(pd_dev);
+            pm_runtime_disable(pd_dev);
+            device_unregister(pd_dev);
+            atomic_set(&w->bound, 0);
+            mutex_unlock(&nv_rs_genpd_watch_lock);
+            return err;
+        }
+        w->pd_dev = pd_dev;
         w->dev = get_device(dev);
         w->active = true;
     }
@@ -1437,6 +1664,13 @@ static int nv_rs_platform_genpd_watch_attach(struct nv_rs_platform_gpu *g)
     mutex_unlock(&nv_rs_genpd_watch_lock);
     return 0;
 }
+#else
+static int nv_rs_platform_genpd_watch_attach(struct nv_rs_platform_gpu *g)
+{
+    (void)g;
+    return -EOPNOTSUPP;
+}
+#endif
 
 static void nv_rs_platform_quiesce(struct nv_rs_platform_gpu *g)
 {
@@ -1506,11 +1740,9 @@ static void nv_rs_platform_quiesce(struct nv_rs_platform_gpu *g)
             if (atomic_read(&w->off_confirmed) != 0)
                 schedule_work(&w->reclaim_work);
         } else {
-            if (w->active) {
-                dev_pm_genpd_remove_notifier(w->dev);
+            if (nv_rs_platform_genpd_watch_detach_notifier(w)) {
                 drop_dev = w->dev;
                 w->dev = NULL;
-                w->active = false;
             }
             atomic_set(&w->bound, 0);
         }
@@ -2681,6 +2913,7 @@ void nv_rs_platform_driver_unregister(void)
 {
     struct nv_rs_retained_inst *e;
     struct nv_rs_genpd_watch *w;
+    struct nv_rs_genpd_watch *pinned_head = NULL;
 
     if (platform_driver_registered) {
         platform_driver_unregister(&nv_rs_platform_driver);
@@ -2689,22 +2922,28 @@ void nv_rs_platform_driver_unregister(void)
     mutex_lock(&nv_rs_genpd_watch_lock);
     while ((w = nv_rs_genpd_watches) != NULL) {
         struct device *drop_dev = NULL;
+        bool detached;
 
         nv_rs_genpd_watches = w->next;
         w->next = NULL;
-        if (w->active) {
+        detached = nv_rs_platform_genpd_watch_detach_notifier(w);
+        if (detached) {
             drop_dev = w->dev;
-            dev_pm_genpd_remove_notifier(drop_dev);
             w->dev = NULL;
-            w->active = false;
         }
         mutex_unlock(&nv_rs_genpd_watch_lock);
         if (drop_dev)
             put_device(drop_dev);
         cancel_work_sync(&w->reclaim_work);
-        kfree(w);
+        if (detached) {
+            kfree(w);
+        } else {
+            w->next = pinned_head;
+            pinned_head = w;
+        }
         mutex_lock(&nv_rs_genpd_watch_lock);
     }
+    nv_rs_genpd_watches = pinned_head;
     mutex_unlock(&nv_rs_genpd_watch_lock);
 
     nv_rs_platform_reclaim_retained_for(NULL, false);

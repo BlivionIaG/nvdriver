@@ -3938,6 +3938,7 @@ static int __init nv_rs_drm_init(void)
 {
 	u32 gpu_ids[NV_RS_KMS_MAX_GPUS];
 	u32 count, i;
+	bool plat_seen = false;
 	int ret;
 
 	nv_rs_drm_exiting = false;
@@ -3956,22 +3957,25 @@ static int __init nv_rs_drm_init(void)
 
 	nv_kms.set_drm_callbacks(&nv_rs_drm_kms_callbacks);
 
-	if (tegra_gv11b) {
-		ret = nv_rs_drm_register_gpu(NV_RS_DRM_PLAT_GPU_ID, NULL);
+	count = nv_kms.enumerate_gpus(gpu_ids, NV_RS_KMS_MAX_GPUS);
+	for (i = 0; i < count; i++) {
+		bool is_plat = tegra_gv11b && gpu_ids[i] == NV_RS_DRM_PLAT_GPU_ID;
+
+		if (gpu_ids[i] == NV_RS_DRM_PLAT_GPU_ID)
+			plat_seen = true;
+		ret = nv_rs_drm_register_gpu(gpu_ids[i], NULL);
 		if (ret) {
-			nv_rs_drm_stop_and_drain_devices();
-			destroy_workqueue(nv_rs_fence_wq);
-			nv_rs_fence_wq = NULL;
-			return ret;
+			if (is_plat)
+				goto err_teardown;
+			pr_warn("nvidia_rs_drm: failed to register gpu_id=0x%x: %d\n",
+				gpu_ids[i], ret);
 		}
 	}
 
-	count = nv_kms.enumerate_gpus(gpu_ids, NV_RS_KMS_MAX_GPUS);
-	for (i = 0; i < count; i++) {
-		ret = nv_rs_drm_register_gpu(gpu_ids[i], NULL);
+	if (tegra_gv11b && !plat_seen) {
+		ret = nv_rs_drm_register_gpu(NV_RS_DRM_PLAT_GPU_ID, NULL);
 		if (ret)
-			pr_warn("nvidia_rs_drm: failed to register gpu_id=0x%x: %d\n",
-				gpu_ids[i], ret);
+			goto err_teardown;
 	}
 
 	/* If nvidia_rs has not bound any GPU yet (e.g. headless/EDU VM), bind a PCI or platform node. */
@@ -3987,15 +3991,17 @@ static int __init nv_rs_drm_init(void)
 		ret = nv_rs_drm_register_gpu(fallback_id, pdev);
 		if (pdev)
 			pci_dev_put(pdev);
-		if (ret) {
-			nv_rs_drm_stop_and_drain_devices();
-			destroy_workqueue(nv_rs_fence_wq);
-			nv_rs_fence_wq = NULL;
-			return ret;
-		}
+		if (ret)
+			goto err_teardown;
 	}
 
 	return 0;
+
+err_teardown:
+	nv_rs_drm_stop_and_drain_devices();
+	destroy_workqueue(nv_rs_fence_wq);
+	nv_rs_fence_wq = NULL;
+	return ret;
 }
 
 static void __exit nv_rs_drm_exit(void)

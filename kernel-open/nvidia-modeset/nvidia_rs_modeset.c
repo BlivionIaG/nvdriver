@@ -1274,33 +1274,101 @@ static int kms_set_drm_callbacks(const struct nv_rs_kms_drm_callbacks *cb)
 	return 0;
 }
 
+static int kms_query_rm_device_instance_for_client(u32 h_client, u32 gpu_id,
+						   u32 *out_inst)
+{
+	u32 id_info[8];
+	u32 st;
+
+	if (!out_inst || h_client == 0 || gpu_id == 0)
+		return -EINVAL;
+
+	memset(id_info, 0, sizeof(id_info));
+	id_info[0] = gpu_id;
+	st = kms_rm_control(h_client, h_client, 0x00000205U,
+			    id_info, sizeof(id_info));
+	if (st != 0)
+		return -ENODEV;
+
+	*out_inst = id_info[2]; /* NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS.deviceInstance (+0x08) */
+	return 0;
+}
+
+static int kms_find_attached_gpu_by_rm_instance(u32 rm_device_id,
+						 u32 *out_gpu_id,
+						 u32 *out_attached_count)
+{
+	u32 attached_ids[NV_RS_KMS_MAX_GPUS];
+	u32 h_client = 0;
+	u32 attached_count = 0;
+	u32 st, i;
+	int rc = -ENOENT;
+
+	if (out_attached_count)
+		*out_attached_count = 0;
+	if (!out_gpu_id)
+		return -EINVAL;
+
+	st = kms_rm_alloc_root(&h_client);
+	if (st != 0 || h_client == 0)
+		return -EIO;
+
+	memset(attached_ids, 0xff, sizeof(attached_ids));
+	st = kms_rm_control(h_client, h_client, 0x00000201U,
+			    attached_ids, sizeof(attached_ids));
+	if (st != 0) {
+		kms_rm_free(h_client, 0, h_client);
+		return -EIO;
+	}
+
+	for (i = 0; i < NV_RS_KMS_MAX_GPUS; i++) {
+		u32 inst = 0;
+
+		if (attached_ids[i] == 0xffffffffU)
+			break;
+		if (attached_ids[i] == 0U)
+			continue;
+		attached_count++;
+		if (kms_query_rm_device_instance_for_client(h_client,
+							    attached_ids[i],
+							    &inst) == 0 &&
+		    inst == rm_device_id) {
+			*out_gpu_id = attached_ids[i];
+			rc = 0;
+			break;
+		}
+	}
+
+	kms_rm_free(h_client, 0, h_client);
+	if (out_attached_count)
+		*out_attached_count = attached_count;
+	return rc;
+}
+
 static int kms_find_device_instance_strict(u32 gpu_id, u32 *out_inst)
 {
-	struct nv_rs_modeset_gpu_info *infos;
-	u32 count, i;
-	int rc = -ENODEV;
+	u32 h_client = 0;
+	u32 st;
+	int rc;
 
 	if (!out_inst)
 		return -EINVAL;
-	infos = kcalloc(NV_RS_KMS_MAX_GPUS, sizeof(*infos), GFP_KERNEL);
-	if (!infos)
-		return -ENOMEM;
-	count = nv_rs_modeset_enumerate_gpus(infos);
-	if (count > NV_RS_KMS_MAX_GPUS)
-		count = NV_RS_KMS_MAX_GPUS;
-	if (count == 0 && gpu_id == 0) {
-		*out_inst = 0;
-		rc = 0;
-	} else {
-		for (i = 0; i < count; i++) {
-			if (infos[i].gpu_id == gpu_id) {
-				*out_inst = i;
-				rc = 0;
-				break;
-			}
+	if (gpu_id == 0) {
+		u32 gpu_ids[NV_RS_KMS_MAX_GPUS];
+		u32 count = kms_enumerate_gpus(gpu_ids, NV_RS_KMS_MAX_GPUS);
+
+		if (count == 0) {
+			*out_inst = 0;
+			return 0;
 		}
+		return -ENODEV;
 	}
-	kfree(infos);
+
+	st = kms_rm_alloc_root(&h_client);
+	if (st != 0 || h_client == 0)
+		return -EIO;
+	rc = kms_query_rm_device_instance_for_client(h_client, gpu_id, out_inst);
+	kms_rm_free(h_client, 0, h_client);
 	return rc;
 }
 
@@ -1379,19 +1447,11 @@ static int kms_init_rm_session(struct nv_rs_kms_device *dev)
 	 * registered GPU has not been opened yet. */
 	if (dev->gpu_id == 0) {
 		dev_inst = 0;
-	} else {
-		u32 id_info[8];
-
-		memset(id_info, 0, sizeof(id_info));
-		id_info[0] = dev->gpu_id;
-		st = kms_rm_control(h_client, h_client, 0x00000205U,
-				    id_info, sizeof(id_info));
-		if (st != 0) {
-			kms_rm_free(h_client, 0, h_client);
-			rc = -ENODEV;
-			goto done;
-		}
-		dev_inst = id_info[2]; /* NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS.deviceInstance (+0x08) */
+	} else if (kms_query_rm_device_instance_for_client(h_client, dev->gpu_id,
+							 &dev_inst) != 0) {
+		kms_rm_free(h_client, 0, h_client);
+		rc = -ENODEV;
+		goto done;
 	}
 	KMS_MARK("root-client");
 
@@ -6534,22 +6594,32 @@ static int kms_open_for_rm_device(u32 rm_device_id,
 				  struct nv_rs_kms_device **out_dev)
 {
 	u32 gpu_ids[NV_RS_KMS_MAX_GPUS];
-	u32 count;
+	u32 count, attached_count = 0;
 	u32 gpu_id = 0;
+	int rc;
 
 	if (!out_dev)
 		return -EINVAL;
 	*out_dev = NULL;
 
+	/* Resolve rm_device_id through RM's attached deviceInstance mapping
+	 * first so preopened GPUs never alias the wrong GPU by registry index. */
+	rc = kms_find_attached_gpu_by_rm_instance(rm_device_id, &gpu_id,
+						  &attached_count);
+	if (rc == 0)
+		return kms_open_device(gpu_id, out_dev);
+
 	count = kms_enumerate_gpus(gpu_ids, NV_RS_KMS_MAX_GPUS);
-	if (rm_device_id < count) {
-		gpu_id = gpu_ids[rm_device_id];
+	if (attached_count == 0 && rm_device_id == 0 && count > 0) {
+		gpu_id = gpu_ids[0];
 		return kms_open_device(gpu_id, out_dev);
 	}
+	if (rm_device_id < count)
+		return -ENODEV;
 	if (!virtual_display)
 		return 0;
 
-	if (kms_open_device(gpu_id, out_dev) != 0)
+	if (kms_open_device(0, out_dev) != 0)
 		*out_dev = NULL;
 	return 0;
 }

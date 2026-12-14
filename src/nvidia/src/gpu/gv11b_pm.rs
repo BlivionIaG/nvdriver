@@ -303,6 +303,12 @@ pub enum PmEvent {
     /// (original drained `Idle` state remains intact). Valid only from
     /// `PoweringOff`.
     ///
+    /// Delivery order with `RuntimeFault`: any `RuntimeFault` raised while the
+    /// retiring `PowerOff(op_id)` operation is active MUST be delivered BEFORE
+    /// `RailgateRefused(op_id)` so pending replay, pin, or fatal obligations
+    /// take precedence over a clean return to `Idle` (while a clean refusal
+    /// with no queued fault still returns `Idle`).
+    ///
     /// - If `pending_pin` or `pending_fatal` is set, those obligations take
     ///   precedence (`Pinned` with `HoldPinned`/`AbortPinned`, or `Failed` with
     ///   `Abort`).
@@ -428,7 +434,12 @@ pub enum PmAction {
     /// until `PmAction::Ready` or terminal teardown, without requiring a
     /// successful DMA drain on paths where DMA quiescence could not be
     /// confirmed. A subsequent fatal fault before reset escalates under the
-    /// same `reset_id` via `EscalateReset`.
+    /// same `reset_id` via `EscalateReset`. If the platform rejects a reset
+    /// request, the executor retains ownership of that reset episode and MUST
+    /// either retry the reset under the same `reset_id` or tear down the
+    /// partition while keeping the work-submission barrier closed and DMA
+    /// buffers pinned until `PlatformResetDone(reset_id)` or teardown
+    /// completes.
     HoldPinned(u64),
     /// Freshly minted reset episode for a deterministic fatal fault raised
     /// alongside unconfirmed DMA quiescence: report `fault`, keep DMA buffers
@@ -439,7 +450,10 @@ pub enum PmAction {
     /// submissions) before requesting the platform reset and keep it active
     /// until `PmAction::Ready` or terminal teardown, without requiring a
     /// successful DMA drain on paths where DMA quiescence could not be
-    /// confirmed.
+    /// confirmed. If the platform rejects the reset request, the executor
+    /// retains ownership and MUST either retry under the same `reset_id` or
+    /// tear down the partition while keeping the barrier closed and DMA pinned
+    /// until `PlatformResetDone(reset_id)` or teardown completes.
     AbortPinned { fault: Fault, reset_id: u64 },
     /// Freshly minted reset episode after retry budget exhaustion: report the
     /// fault and request a platform reset; report it with
@@ -458,6 +472,11 @@ pub enum PmAction {
     /// partition-wide engine and MMU/DMA quiescence under that closed barrier
     /// before reporting the fault as quiesced (otherwise it must be reported
     /// unquiesced so `HoldPinned` / `IdExhausted { pin_dma: true }` applies).
+    /// If the platform rejects the reset request, the executor retains
+    /// ownership of that reset episode and MUST either retry under the same
+    /// `reset_id` or tear down the partition while keeping the barrier closed
+    /// and DMA pinned until `PlatformResetDone(reset_id)` or teardown
+    /// completes.
     ResetRequired { fault: Fault, reset_id: u64 },
     /// Escalates an already-outstanding platform reset episode (`reset_id` was
     /// previously issued by `ResetRequired` or `HoldPinned`): do NOT request a

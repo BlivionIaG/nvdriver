@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 typedef int32_t s32;
+typedef int64_t s64;
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef uint64_t resource_size_t;
@@ -97,6 +98,9 @@ static inline int atomic_read(const atomic_t *v) { return v->counter; }
 static inline void atomic_set(atomic_t *v, int i) { v->counter = i; }
 static inline void atomic_inc(atomic_t *v) { v->counter++; }
 static inline int atomic_inc_return(atomic_t *v) { return ++v->counter; }
+typedef struct { s64 counter; } atomic64_t;
+static inline s64 atomic64_read(const atomic64_t *v) { return v->counter; }
+static inline void atomic64_inc(atomic64_t *v) { v->counter++; }
 #ifndef smp_mb
 #define smp_mb() ((void)0)
 #endif
@@ -1169,7 +1173,9 @@ struct nv_rs_genpd_watch {
     struct notifier_block nb;
     struct work_struct reclaim_work;
     atomic_t bound;               /* 1 while owned by a probed nv_rs_platform_gpu */
-    atomic_t off_confirmed;       /* 1 once GENPD_NOTIFY_OFF observed */
+    atomic_t domain_off;          /* 1 while latest genpd notice is OFF; cleared on PRE_ON/ON */
+    atomic64_t off_seq;           /* monotonic count of GENPD_NOTIFY_OFF deliveries */
+    s64 retained_off_seq;         /* off_seq when retained DMA was kept or last reclaimed */
     bool active;                  /* true while notifier attached to pd_dev */
 };
 
@@ -1546,12 +1552,13 @@ static int nv_rs_platform_genpd_notify(struct notifier_block *nb, unsigned long 
 
     (void)data;
     if (action == GENPD_NOTIFY_OFF) {
-        atomic_set(&w->off_confirmed, 1);
+        atomic_set(&w->domain_off, 1);
+        atomic64_inc(&w->off_seq);
         smp_mb();
         if (atomic_read(&w->bound) == 0)
             schedule_work(&w->reclaim_work);
     } else if (action == GENPD_NOTIFY_ON || action == GENPD_NOTIFY_PRE_ON) {
-        atomic_set(&w->off_confirmed, 0);
+        atomic_set(&w->domain_off, 0);
     }
     return NOTIFY_OK;
 }
@@ -1560,13 +1567,16 @@ static void nv_rs_platform_genpd_reclaim_work(struct work_struct *work)
 {
     struct nv_rs_genpd_watch *w = container_of(work, struct nv_rs_genpd_watch, reclaim_work);
     struct device *drop_dev = NULL;
+    s64 seq;
 
     mutex_lock(&nv_rs_genpd_watch_lock);
-    if (!w->active || atomic_read(&w->bound) != 0 || atomic_read(&w->off_confirmed) == 0) {
+    seq = atomic64_read(&w->off_seq);
+    if (!w->active || atomic_read(&w->bound) != 0 || seq == w->retained_off_seq) {
         mutex_unlock(&nv_rs_genpd_watch_lock);
         return;
     }
     nv_rs_platform_reclaim_retained_for(w->dev, true);
+    w->retained_off_seq = seq;
     if (nv_rs_platform_genpd_watch_detach_notifier(w)) {
         drop_dev = w->dev;
         w->dev = NULL;
@@ -1582,6 +1592,7 @@ static int nv_rs_platform_genpd_watch_attach(struct nv_rs_platform_gpu *g)
     struct nv_rs_genpd_watch *w;
     struct device *pd_dev;
     int err;
+    s64 seq;
 
     mutex_lock(&nv_rs_genpd_watch_lock);
     for (w = nv_rs_genpd_watches; w != NULL; w = w->next) {
@@ -1607,12 +1618,14 @@ static int nv_rs_platform_genpd_watch_attach(struct nv_rs_platform_gpu *g)
 
     mutex_lock(&nv_rs_genpd_watch_lock);
     if (w->active) {
-        if (atomic_read(&w->off_confirmed) != 0) {
+        seq = atomic64_read(&w->off_seq);
+        if (seq != w->retained_off_seq) {
             nv_rs_platform_reclaim_retained_for(dev, true);
-            atomic_set(&w->off_confirmed, 0);
+            w->retained_off_seq = seq;
         }
     } else {
-        atomic_set(&w->off_confirmed, 0);
+        atomic_set(&w->domain_off, 0);
+        w->retained_off_seq = atomic64_read(&w->off_seq);
         pd_dev = kzalloc(sizeof(*pd_dev), GFP_KERNEL);
         if (!pd_dev) {
             atomic_set(&w->bound, 0);
@@ -1679,6 +1692,7 @@ static void nv_rs_platform_quiesce(struct nv_rs_platform_gpu *g)
     bool genpd_off_ok = false;
     bool stop_confirmed = false;
     bool pm_suspended = false;
+    s64 off_seq_before = 0;
 
     if (!g || !g->pdev)
         return;
@@ -1705,14 +1719,13 @@ static void nv_rs_platform_quiesce(struct nv_rs_platform_gpu *g)
         clk_disable_unprepare(g->clk_gpu);
         g->clk_gpu_on = false;
     }
+    off_seq_before = g->genpd_watch ? atomic64_read(&g->genpd_watch->off_seq) : 0;
     if (g->pm_active) {
-        if (g->genpd_watch)
-            atomic_set(&g->genpd_watch->off_confirmed, 0);
         pm_runtime_put_sync(dev);
         pm_suspended = pm_runtime_status_suspended(dev);
     }
     genpd_off_ok = g->genpd_nb_registered && g->genpd_watch &&
-                   atomic_read(&g->genpd_watch->off_confirmed) != 0;
+                   atomic64_read(&g->genpd_watch->off_seq) != off_seq_before;
     stop_confirmed = reset_asserted_ok || genpd_off_ok;
     /*
      * Legacy BAR2 instance blocks from earlier unbinds are reclaimed on confirmed stop or runtime
@@ -1735,9 +1748,10 @@ static void nv_rs_platform_quiesce(struct nv_rs_platform_gpu *g)
 
         mutex_lock(&nv_rs_genpd_watch_lock);
         if (nv_rs_platform_has_retained_reset(dev)) {
+            w->retained_off_seq = off_seq_before;
             atomic_set(&w->bound, 0);
             smp_mb();
-            if (atomic_read(&w->off_confirmed) != 0)
+            if (atomic64_read(&w->off_seq) != w->retained_off_seq)
                 schedule_work(&w->reclaim_work);
         } else {
             if (nv_rs_platform_genpd_watch_detach_notifier(w)) {

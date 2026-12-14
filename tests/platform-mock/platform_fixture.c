@@ -675,6 +675,35 @@ static void test_cold_bringup(struct platform_device *pdev, struct clk *c_gpu,
                pdev->dev.mock_dev_refs == dev_refs_base);
         assert(pdev->dev.mock_dma_allocs == pdev->dev.mock_dma_frees);
 
+        /* Monotonic off_seq prevents PRE_ON/ON delivered after GENPD_NOTIFY_OFF from erasing
+         * OFF evidence when reclaim_work has not run before re-probe at bringup=5. */
+        pdev->dev.pm_domain = &dummy_genpd;
+        tegra_gv11b_bringup = 5U;
+        bringup_reset_mocks(pdev, true, true);
+        dummy_genpd.mock_poweroff_fail = true;
+        assert(nv_rs_platform_probe(pdev) == 0);
+        nv_rs_platform_remove(pdev);
+        pdev->dev.pm_domain = NULL;
+        assert(dummy_genpd.power_notifiers != NULL && nv_rs_mock_recs_live == 5);
+        dummy_genpd.mock_poweroff_fail = false;
+        nv_rs_mock_genpd_notify_all(&dummy_genpd, GENPD_NOTIFY_OFF);
+        pdev->dev.pm_domain = &dummy_genpd;
+        nv_rs_mock_genpd_notify_all(&dummy_genpd, GENPD_NOTIFY_PRE_ON);
+        nv_rs_mock_genpd_notify_all(&dummy_genpd, GENPD_NOTIFY_ON);
+        assert(nv_rs_mock_recs_live == 5);
+        nv_rs_mock_bringup.fb_calls = 0;
+        nv_rs_mock_bringup.acr_calls = 0;
+        nv_rs_mock_bringup.gr_calls = 0;
+        assert(nv_rs_platform_probe(pdev) == 0);
+        assert(nv_rs_mock_bringup.fb_calls == 1 && nv_rs_mock_bringup.acr_calls == 1 &&
+               nv_rs_mock_bringup.gr_calls == 1);
+        nv_rs_platform_remove(pdev);
+        assert(dummy_genpd.power_notifiers == NULL && dummy_genpd.attached_devs == 0U &&
+               nv_rs_mock_pd_devs_live == 0);
+        assert(nv_rs_mock_recs_live == 0 && nv_rs_mock_module_refs == 0 &&
+               pdev->dev.mock_dev_refs == dev_refs_base);
+        assert(pdev->dev.mock_dma_allocs == pdev->dev.mock_dma_frees);
+
         /* If dev_pm_genpd_remove_notifier fails, keep watch active/allocated (no dangling chain UAF)
          * until removal succeeds on a subsequent unregister. */
         tegra_gv11b_bringup = 2U;

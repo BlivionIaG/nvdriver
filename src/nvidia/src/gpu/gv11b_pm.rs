@@ -254,6 +254,15 @@ pub enum PmEvent {
     /// Current `Booting` stage failed with `Fault`. Executor must drain/retire
     /// prior attempt work before replay so stale failures never cross attempts.
     StageFailed(Gv11bStage, Fault),
+    /// Reports a runtime fault. When the fault is raised from `Active` (where
+    /// the work-submission barrier is open), the executor may report a quiesced
+    /// fault (`quiesced: true` / `gr_quiesced: true`) ONLY after closing the
+    /// work-submission barrier (preventing new work submission) and confirming
+    /// partition-wide engine and MMU/DMA quiescence under that closed barrier,
+    /// keeping the barrier closed until `PmAction::Ready` or terminal teardown;
+    /// if quiescence cannot be confirmed under the closed barrier, the executor
+    /// must classify the fault as unquiesced (`quiesced: false` /
+    /// `gr_quiesced: false`) so the pinned outcome applies.
     RuntimeFault(Fault),
     /// Transition from `Active` to `Idle`. Before sending `GoIdle`, the
     /// executor must have the work-submission barrier (preventing new work
@@ -413,7 +422,12 @@ pub enum PmAction {
     /// enters terminal `PmState::Failed(fatal)` (`PmAction::Abort(fatal)`)
     /// instead of `Railgated`. If a pin-class or unquiesced fatal fault
     /// arrives before reset, the machine escalates to `PmState::Pinned` under
-    /// the same `reset_id` via `EscalateReset { reset_id, fatal }`.
+    /// the same `reset_id` via `EscalateReset { reset_id, fatal }`. When entered
+    /// from a quiesced fault raised in `Active`, the no-pin contract relies on
+    /// the executor having closed the work-submission barrier and confirmed
+    /// partition-wide engine and MMU/DMA quiescence under that closed barrier
+    /// before reporting the fault as quiesced (otherwise it must be reported
+    /// unquiesced so `HoldPinned` / `IdExhausted { pin_dma: true }` applies).
     ResetRequired { fault: Fault, reset_id: u64 },
     /// Escalates an already-outstanding platform reset episode (`reset_id` was
     /// previously issued by `ResetRequired` or `HoldPinned`): do NOT request a
@@ -422,6 +436,13 @@ pub enum PmAction {
     /// `f` and enter terminal `PmState::Failed(f)` when that reset finishes.
     EscalateReset { reset_id: u64, fatal: Option<Fault> },
     /// Give up; report the fault (no DMA pin obligation). Terminal.
+    ///
+    /// For a fatal fault raised from `Active`, this no-pin contract requires
+    /// that the executor closed the work-submission barrier and confirmed
+    /// partition-wide engine and MMU/DMA quiescence under that closed barrier
+    /// before reporting the fault as quiesced (otherwise it must be reported
+    /// unquiesced so `AbortPinned` / `IdExhausted { pin_dma: true }` applies),
+    /// and that the barrier remains closed through terminal teardown.
     Abort(Fault),
     /// Episode ID counter (`u64::MAX`) was exhausted before a nonzero reset ID
     /// could be minted; no further transitions or `PlatformResetDone`

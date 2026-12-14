@@ -328,14 +328,22 @@ pub enum PmEvent {
     /// of `Pinned`/`Exhausted`. A stale, duplicate, or zero (`0`) ID is
     /// rejected.
     ///
-    /// Delivery order with `PowerOffFailed`: for a pending power operation the
-    /// executor must deliver `PlatformResetDone(op_id)` only after the reset has
-    /// retired that operation, instead of `PowerOffFailed(op_id)`; any later
-    /// completion (`PowerOffDone`/`PowerOffFailed`) for it is then rejected as
-    /// stale. If `PowerOffFailed(op_id)` was delivered first, `Pinned` mints a
-    /// fresh `reset_id`, `PlatformResetDone(op_id)` is rejected as stale, and
-    /// any reset performed after that failure must be acknowledged with
-    /// `PlatformResetDone(reset_id)`.
+    /// Delivery order with `PowerOffFailed` and `RuntimeFault`: for a pending
+    /// power operation (`PowerOff`/`PowerCycle`), pin, or exhaustion reset, any
+    /// `RuntimeFault` raised while that operation or reset is active MUST be
+    /// delivered BEFORE `PlatformResetDone(op_id)` (or `PlatformResetDone(reset_id)`),
+    /// before the reset acknowledgment retires the episode into `Railgated`. Once
+    /// `PlatformResetDone` enters `Railgated`, any late `RuntimeFault` from that
+    /// retiring operation is rejected as an invalid transition
+    /// (`InvalidTransition`), so the executor must flush/deliver pending faults
+    /// from the retiring operation first. Likewise, for a pending power
+    /// operation the executor must deliver `PlatformResetDone(op_id)` only after
+    /// the reset has retired that operation, instead of `PowerOffFailed(op_id)`;
+    /// any later completion (`PowerOffDone`/`PowerOffFailed`) for it is then
+    /// rejected as stale. If `PowerOffFailed(op_id)` was delivered first,
+    /// `Pinned` mints a fresh `reset_id`, `PlatformResetDone(op_id)` is
+    /// rejected as stale, and any reset performed after that failure must be
+    /// acknowledged with `PlatformResetDone(reset_id)`.
     ///
     /// Refills the retry budget and returns to `Railgated`, unless a fatal
     /// fault was raised while the operation, pin, or exhaustion reset was
@@ -468,13 +476,22 @@ pub struct InvalidTransition {
 ///
 /// Must be driven serially by a single synchronous executor that executes one
 /// stage or power transition at a time and drains/retires older work before
-/// replaying. Each `PowerOff`, `PowerCycle`, `HoldPinned`, `AbortPinned`, and
-/// `ResetRequired` carries an ID from one monotonic sequence so stale or
-/// duplicate completions and reset acknowledgments from earlier episodes are
-/// rejected; episode IDs are monotonic non-zero `u64` values that never wrap
-/// (`0` marks permanent counter exhaustion and is never accepted by
-/// `PlatformResetDone`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// replaying. Episode ID uniqueness and stale-acknowledgment rejection are
+/// scoped to a single `Gv11bPm` machine lifetime: this type is intentionally
+/// neither `Clone` nor `Copy` so saved snapshots cannot rewind the allocator
+/// and reuse an ID (callers may still copy the inspection state returned by
+/// `state()`), and an executor must drain/retire all completions and reset
+/// acknowledgments from a previous machine before replacing it with a new
+/// `Gv11bPm`.
+///
+/// Each `PowerOff`, `PowerCycle`, `HoldPinned`, `AbortPinned`, and
+/// `ResetRequired` (and `EscalateReset`) carries an ID from one monotonic
+/// sequence so stale or duplicate completions and reset acknowledgments from
+/// earlier episodes are rejected; episode IDs are monotonic non-zero `u64`
+/// values that never wrap (`0` is never minted or accepted by
+/// `PlatformResetDone`, and counter exhaustion transitions to terminal
+/// `PmState::IdExhausted` / `PmAction::IdExhausted`).
+#[derive(Debug, PartialEq, Eq)]
 pub struct Gv11bPm {
     state: PmState,
     retry_budget: u8,

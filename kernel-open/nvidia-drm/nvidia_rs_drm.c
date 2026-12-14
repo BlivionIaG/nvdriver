@@ -3478,14 +3478,29 @@ err_cleanup:
 
 static int nv_rs_drm_open(struct drm_device *dev, struct drm_file *file_priv)
 {
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 	struct nv_rs_drm_file_priv *fp;
+	int idx;
 
-	(void)dev;
 	fp = kzalloc(sizeof(*fp), GFP_KERNEL);
 	if (!fp)
 		return -ENOMEM;
 	fp->unique_id = (u64)atomic64_inc_return(&nv_rs_drm_file_id_gen);
 	file_priv->driver_priv = fp;
+
+	if (nv_dev && nv_dev->render_only && nv_dev->kms_dev && drm_dev_enter(dev, &idx)) {
+		if (nv_kms.check_fd_memory && nv_kms.check_fd_memory(nv_dev->kms_dev) == 0 &&
+		    nv_kms.get_gpu_caps) {
+			struct nv_rs_kms_gpu_caps caps;
+
+			if (nv_kms.get_gpu_caps(nv_dev->kms_dev, &caps) == 0) {
+				spin_lock(&nv_dev->caps_lock);
+				nv_dev->caps = caps;
+				spin_unlock(&nv_dev->caps_lock);
+			}
+		}
+		drm_dev_exit(idx);
+	}
 	return 0;
 }
 

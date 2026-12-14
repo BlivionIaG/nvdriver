@@ -300,6 +300,9 @@ struct nv_rs_kms_ops {
 	int (*check_fd_memory)(struct nv_rs_kms_device *dev);
 };
 
+/* Legacy un-checked entry point: populates only the pre-check_fd_memory prefix
+ * up to `release_issuer_permissions`. New callers should use
+ * `nv_rs_kms_get_ops_checked(&ops, sizeof(ops))`. */
 int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops);
 int nv_rs_kms_get_ops_checked(struct nv_rs_kms_ops *out_ops, size_t out_size);
 

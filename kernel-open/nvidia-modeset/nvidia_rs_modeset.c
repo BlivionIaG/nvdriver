@@ -1193,6 +1193,14 @@ static void kms_quiesce_hw_locked(struct nv_rs_kms_device *dev);
 
 static void nv_rs_ms_cb_remove(u32 gpu_id)
 {
+	/* Tear down DRM first while display MMIO and vblank delivery are live so
+	 * drm_dev_unplug() + drm_atomic_helper_shutdown() drain in-flight commits
+	 * cleanly before kms_quiesce_hw_locked() unmaps BAR0/FE and frees RM. */
+	down_read(&nv_rs_drm_lifecycle_rwsem);
+	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_remove)
+		nv_rs_drm_cbs.gpu_remove(gpu_id);
+	up_read(&nv_rs_drm_lifecycle_rwsem);
+
 	for (;;) {
 		struct nv_rs_kms_device *target = NULL, *iter;
 
@@ -1217,11 +1225,6 @@ static void nv_rs_ms_cb_remove(u32 gpu_id)
 		kms_quiesce_hw_locked(target);
 		mutex_unlock(&nv_rs_kms_open_lock);
 	}
-
-	down_read(&nv_rs_drm_lifecycle_rwsem);
-	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_remove)
-		nv_rs_drm_cbs.gpu_remove(gpu_id);
-	up_read(&nv_rs_drm_lifecycle_rwsem);
 }
 
 static void nv_rs_ms_cb_suspend(u32 gpu_id)
@@ -1789,17 +1792,23 @@ static bool kms_is_render_only_soc(const struct nv_rs_kms_device *dev)
  * kms_open_device() leaves it detached; reject RM import/export operations
  * there instead of failing import with -ENOMEM, reporting an unbound export as
  * success, or silently creating a CPU-only surface. */
+static void kms_retry_deferred_rm_attach(struct nv_rs_kms_device *dev);
+
 static int kms_check_fd_memory(struct nv_rs_kms_device *dev)
 {
 	u32 h_client;
-	bool render_only_soc;
+	bool render_only_soc, retired;
 
 	if (!dev)
 		return -EINVAL;
+	kms_retry_deferred_rm_attach(dev);
 	mutex_lock(&nv_rs_kms_lock);
+	retired = dev->retired;
 	h_client = dev->h_client;
 	render_only_soc = kms_is_render_only_soc(dev);
 	mutex_unlock(&nv_rs_kms_lock);
+	if (retired)
+		return -ENODEV;
 	return nv_rs_drm_fd_memory_errno(h_client != 0 ? 1 : 0,
 					 render_only_soc ? 1 : 0);
 }
@@ -1901,6 +1910,24 @@ static int kms_try_attach_rm_locked(struct nv_rs_kms_device *dev)
 		return rc;
 	}
 	return 0;
+}
+
+static void kms_retry_deferred_rm_attach(struct nv_rs_kms_device *dev)
+{
+	bool need_retry;
+
+	if (!dev || dev->gpu_id == 0U)
+		return;
+	mutex_lock(&nv_rs_kms_lock);
+	need_retry = !dev->retired && kms_is_render_only_soc(dev) &&
+		     !dev->rm_open && dev->h_client == 0U;
+	mutex_unlock(&nv_rs_kms_lock);
+	if (!need_retry)
+		return;
+
+	mutex_lock(&nv_rs_kms_open_lock);
+	(void)kms_try_attach_rm_locked(dev);
+	mutex_unlock(&nv_rs_kms_open_lock);
 }
 
 static void kms_close_device(struct nv_rs_kms_device *dev);
@@ -3648,15 +3675,25 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 {
 	struct nv_rs_kms_mem_entry *entry;
 	u64 hid, aligned_size;
-	u32 slot, h_mem, h_dev, type_rm, st;
+	u32 slot, h_client, h_mem, h_dev, type_rm, st;
 	u8 p[20];
 
-	if (!dev || !dev->h_client || size == 0)
+	if (!dev || size == 0)
 		return NULL;
 
 	aligned_size = PAGE_ALIGN(size);
 	if (aligned_size == 0)
 		return NULL;
+
+	mutex_lock(&nv_rs_kms_open_lock);
+	(void)kms_try_attach_rm_locked(dev);
+	mutex_lock(&nv_rs_kms_lock);
+	h_client = dev->retired ? 0U : dev->h_client;
+	mutex_unlock(&nv_rs_kms_lock);
+	if (h_client == 0U) {
+		mutex_unlock(&nv_rs_kms_open_lock);
+		return NULL;
+	}
 
 	hid = (u64)atomic64_inc_return(&nv_rs_kms_handle_gen);
 	slot = (u32)(hid & 0xffffU);
@@ -3670,13 +3707,16 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 	memcpy(p + 0x08, &h_dev, 4);
 	memcpy(p + 0x0c, &h_dev, 4);
 	memcpy(p + 0x10, &h_mem, 4);
-	st = kms_rm_control(dev->h_client, dev->h_client, 0x00003d06U, p, sizeof(p));
-	if (st != 0)
+	st = kms_rm_control(h_client, h_client, 0x00003d06U, p, sizeof(p));
+	if (st != 0) {
+		mutex_unlock(&nv_rs_kms_open_lock);
 		return NULL;
+	}
 
 	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
 	if (!entry) {
-		kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_mem);
+		kms_rm_free(h_client, NV_KMS_H_DEVICE, h_mem);
+		mutex_unlock(&nv_rs_kms_open_lock);
 		return NULL;
 	}
 	kms_init_mem_entry_sync(entry);
@@ -3697,7 +3737,7 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 		int q_rc;
 
 		memset(&va, 0, sizeof(va));
-		q_rc = nv_rs_modeset_query_rm_mem(dev->h_client, h_mem, &va);
+		q_rc = nv_rs_modeset_query_rm_mem(h_client, h_mem, &va);
 		if (q_rc == 0) {
 			u32 h_ctx = NV_KMS_H_FB_CTX_BASE + slot;
 
@@ -3706,7 +3746,8 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 			if (va.size == 0 || aligned_size > va.size) {
 				kms_destroy_mem_entry_sync(entry);
 				kfree(entry);
-				kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_mem);
+				kms_rm_free(h_client, NV_KMS_H_DEVICE, h_mem);
+				mutex_unlock(&nv_rs_kms_open_lock);
 				return NULL;
 			}
 			if (va.bar1_phys == 0) {
@@ -3733,7 +3774,7 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 				bool ctx_ok = false;
 
 				if (nv_rs_modeset_gsp_alloc_ctxdma(
-					    dev->gpu_id, dev->h_client, NV_KMS_H_DEVICE,
+					    dev->gpu_id, h_client, NV_KMS_H_DEVICE,
 					    NV_KMS_H_SUBDEVICE, h_ctx, h_mem, 0, 0,
 					    va.size - 1) == 0) {
 					bool bind_ok = true;
@@ -3742,14 +3783,14 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 						u32 h;
 
 						if (nv_rs_modeset_gsp_bind_ctxdma(
-							    dev->gpu_id, dev->h_client,
+							    dev->gpu_id, h_client,
 							    NV_KMS_H_CORE_CH, h_ctx) != 0)
 							bind_ok = false;
 						for (h = 0; h < NV_RS_KMS_MAX_HEADS && bind_ok; h++) {
 							if (dev->win_ready[h] &&
 							    nv_rs_modeset_gsp_bind_ctxdma(
 								    dev->gpu_id,
-								    dev->h_client,
+								    h_client,
 								    NV_KMS_H_WIN_CH_BASE + h,
 								    h_ctx) != 0)
 								bind_ok = false;
@@ -3759,7 +3800,7 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 						entry->mem.rm_ctxdma_handle = h_ctx;
 						ctx_ok = true;
 					} else {
-						kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_ctx);
+						kms_rm_free(h_client, NV_KMS_H_DEVICE, h_ctx);
 					}
 				}
 				/* On Volta–Ada (< C9), scanout requires a bound ContextDma;
@@ -3769,7 +3810,8 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 						nv_rs_modeset_bar1_unmap(dev->gpu_id, bar1_cookie);
 					kms_destroy_mem_entry_sync(entry);
 					kfree(entry);
-					kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_mem);
+					kms_rm_free(h_client, NV_KMS_H_DEVICE, h_mem);
+					mutex_unlock(&nv_rs_kms_open_lock);
 					return NULL;
 				}
 			}
@@ -3783,10 +3825,12 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 					mutex_unlock(&nv_rs_kms_lock);
 					nv_rs_modeset_bar1_unmap(dev->gpu_id, bar1_cookie);
 					kms_free_memory_entry(dev, entry);
+					mutex_unlock(&nv_rs_kms_open_lock);
 					return NULL;
 				}
 				list_add_tail(&entry->link, &dev->mem_list);
 				mutex_unlock(&nv_rs_kms_lock);
+				mutex_unlock(&nv_rs_kms_open_lock);
 				return &entry->mem;
 			}
 		} else if (q_rc == -ENODEV) {
@@ -3795,7 +3839,7 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 			u64 sys_size = 0;
 			u64 sys_pin_token = 0;
 			int sys_rc = nv_rs_modeset_acquire_rm_sysmem_pages(
-				dev->h_client, h_mem, &sys_pages, &sys_page_count,
+				h_client, h_mem, &sys_pages, &sys_page_count,
 				&sys_size, &sys_pin_token);
 
 			if (sys_rc == 0) {
@@ -3810,7 +3854,8 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 					nv_rs_rmapi_os_release_kms_pages(sys_pin_token);
 					kms_destroy_mem_entry_sync(entry);
 					kfree(entry);
-					kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_mem);
+					kms_rm_free(h_client, NV_KMS_H_DEVICE, h_mem);
+					mutex_unlock(&nv_rs_kms_open_lock);
 					return NULL;
 				}
 				entry->mem.is_vidmem = 0;
@@ -3821,7 +3866,8 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 			} else if (sys_rc == -ENOMEM || sys_rc == -EBUSY) {
 				kms_destroy_mem_entry_sync(entry);
 				kfree(entry);
-				kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_mem);
+				kms_rm_free(h_client, NV_KMS_H_DEVICE, h_mem);
+				mutex_unlock(&nv_rs_kms_open_lock);
 				return NULL;
 			} else {
 				entry->mem.is_vidmem = 0;
@@ -3832,6 +3878,7 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 	mutex_lock(&nv_rs_kms_lock);
 	list_add_tail(&entry->link, &dev->mem_list);
 	mutex_unlock(&nv_rs_kms_lock);
+	mutex_unlock(&nv_rs_kms_open_lock);
 	return &entry->mem;
 }
 
@@ -3888,24 +3935,36 @@ static int kms_export_memory_fd(struct nv_rs_kms_device *dev,
 	u32 type_rm = 1U;
 	u32 h_dev = NV_KMS_H_DEVICE;
 	u32 st, h_client = 0;
+	bool render_only_soc, retired;
 	int rc;
 
 	if (!dev || !mem)
 		return -EINVAL;
-	rc = kms_check_fd_memory(dev);
-	if (rc)
-		return rc;
+
+	mutex_lock(&nv_rs_kms_open_lock);
+	(void)kms_try_attach_rm_locked(dev);
 	mutex_lock(&nv_rs_kms_lock);
+	retired = dev->retired;
 	h_client = dev->h_client;
+	render_only_soc = kms_is_render_only_soc(dev);
 	mutex_unlock(&nv_rs_kms_lock);
-	if (!h_client)
-		return 0; /* Synthetic/guest mode without RM client. */
+	if (retired) {
+		mutex_unlock(&nv_rs_kms_open_lock);
+		return -ENODEV;
+	}
+	rc = nv_rs_drm_fd_memory_errno(h_client != 0 ? 1 : 0,
+				       render_only_soc ? 1 : 0);
+	if (rc) {
+		mutex_unlock(&nv_rs_kms_open_lock);
+		return rc;
+	}
+	if (!h_client) {
+		mutex_unlock(&nv_rs_kms_open_lock);
+		return 0; /* Synthetic/guest mode without RM client (non-retired, non-SoC). */
+	}
 	if (!mem->rm_mem_handle) {
-		mutex_lock(&nv_rs_kms_open_lock);
 		mutex_lock(&nv_rs_kms_lock);
-		h_client = dev->h_client;
-		if (!mem->rm_mem_handle && dev->rm_client_ready &&
-		    h_client != 0U && !dev->retired) {
+		if (dev->rm_client_ready && dev->h_client != 0U && !dev->retired) {
 			struct nv_rs_kms_mem_entry *entry =
 				container_of(mem, struct nv_rs_kms_mem_entry, mem);
 
@@ -3913,17 +3972,18 @@ static int kms_export_memory_fd(struct nv_rs_kms_device *dev,
 			    entry->mem.page_count > 0U) {
 				mutex_unlock(&nv_rs_kms_lock);
 				rc = kms_attach_sysmem_rm_handle(dev, entry);
-				h_client = dev->h_client;
-				mutex_unlock(&nv_rs_kms_open_lock);
-				if (rc != 0)
+				if (rc != 0) {
+					mutex_unlock(&nv_rs_kms_open_lock);
 					return rc;
+				}
 				goto export_fd;
 			}
 		}
 		mutex_unlock(&nv_rs_kms_lock);
-		mutex_unlock(&nv_rs_kms_open_lock);
-		if (!mem->rm_mem_handle)
+		if (!mem->rm_mem_handle) {
+			mutex_unlock(&nv_rs_kms_open_lock);
 			return -EINVAL; /* CPU-backed buffer has no RM memory handle to export via 0x3d05. */
+		}
 	}
 
 export_fd:
@@ -3934,6 +3994,7 @@ export_fd:
 	memcpy(p + 0x0c, &mem->rm_mem_handle, 4);
 	memcpy(p + 0x10, &fd, 4);
 	st = kms_rm_control(h_client, h_client, 0x00003d05U, p, sizeof(p));
+	mutex_unlock(&nv_rs_kms_open_lock);
 	return (st == 0) ? 0 : -EINVAL;
 }
 
@@ -3951,11 +4012,24 @@ static int kms_export_dmabuf_sgt_fd(struct nv_rs_kms_device *dev,
 {
 	u8 p[24];
 	u64 hid;
-	u32 slot, h_tmp, type_rm = 1U, h_dev = NV_KMS_H_DEVICE, st;
+	u32 slot, h_client, h_tmp, type_rm = 1U, h_dev = NV_KMS_H_DEVICE, st;
+	bool retired;
 	int ret;
 
-	if (!dev || !dev->h_client || !sgt || size == 0 || (size & (PAGE_SIZE - 1))) {
+	if (!dev || !sgt || size == 0 || (size & (PAGE_SIZE - 1))) {
 		ret = -EINVAL;
+		goto err_release;
+	}
+
+	mutex_lock(&nv_rs_kms_open_lock);
+	(void)kms_try_attach_rm_locked(dev);
+	mutex_lock(&nv_rs_kms_lock);
+	retired = dev->retired;
+	h_client = dev->h_client;
+	mutex_unlock(&nv_rs_kms_lock);
+	if (retired || h_client == 0U) {
+		mutex_unlock(&nv_rs_kms_open_lock);
+		ret = retired ? -ENODEV : -EOPNOTSUPP;
 		goto err_release;
 	}
 
@@ -3963,12 +4037,14 @@ static int kms_export_dmabuf_sgt_fd(struct nv_rs_kms_device *dev,
 	slot = (u32)(hid & 0xffffU);
 	h_tmp = NV_KMS_H_FB_MEM_BASE + slot;
 
-	ret = nv_rs_rmapi_register_external_sgt(dev->h_client, NV_KMS_H_DEVICE,
+	ret = nv_rs_rmapi_register_external_sgt(h_client, NV_KMS_H_DEVICE,
 						h_tmp, dev->gpu_id, sgt, size,
 						release_fn, release_priv,
 						release_owner);
-	if (ret != 0)
+	if (ret != 0) {
+		mutex_unlock(&nv_rs_kms_open_lock);
 		goto err_release;
+	}
 
 	/* Ownership of `(release_priv, release_owner)` is now held by `h_tmp`. */
 	memset(p, 0, sizeof(p));
@@ -3977,12 +4053,13 @@ static int kms_export_dmabuf_sgt_fd(struct nv_rs_kms_device *dev,
 	memcpy(p + 0x08, &h_dev, 4);
 	memcpy(p + 0x0c, &h_tmp, 4);
 	memcpy(p + 0x10, &fd, 4);
-	st = kms_rm_control(dev->h_client, dev->h_client, 0x00003d05U, p, sizeof(p));
+	st = kms_rm_control(h_client, h_client, 0x00003d05U, p, sizeof(p));
 
 	/* Always drop the temporary handle to avoid circular refcounting:
 	 * on success, the export FD holds the pin; on failure, freeing `h_tmp`
 	 * releases the backing and schedules `release_fn(release_priv)`. */
-	kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_tmp);
+	kms_rm_free(h_client, NV_KMS_H_DEVICE, h_tmp);
+	mutex_unlock(&nv_rs_kms_open_lock);
 	return (st == 0) ? 0 : -EINVAL;
 
 err_release:
@@ -6361,6 +6438,10 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 
 	hs = &dev->heads[commit->head];
 	mutex_lock(&nv_rs_kms_lock);
+	if (dev->retired) {
+		mutex_unlock(&nv_rs_kms_lock);
+		return -ENODEV;
+	}
 	if (dev->h_client != 0U)
 		kms_dp_adopt_retained_cleanups_locked(dev);
 	ret = kms_hw_commit_head(dev, commit);
@@ -6429,16 +6510,21 @@ static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 	if (out_crc)
 		*out_crc = 0;
 	hs = &dev->heads[head];
-	if (!dev->disp_bar0 || !dev->hw_channels_ready ||
-	    !hs->crc_notifier_ready || !hs->crc_notifier_buf.cpu_va)
-		return -ENODEV;
 	words = kmalloc_array(336u, sizeof(u32), GFP_KERNEL);
 	if (!words)
 		return -ENOMEM;
+	mutex_lock(&nv_rs_kms_lock);
+	if (dev->retired || !dev->disp_bar0 || !dev->hw_channels_ready ||
+	    !hs->crc_notifier_ready || !hs->crc_notifier_buf.cpu_va) {
+		mutex_unlock(&nv_rs_kms_lock);
+		kfree(words);
+		return -ENODEV;
+	}
 	src = (const u32 *)hs->crc_notifier_buf.cpu_va;
 	rmb();
 	for (i = 0; i < 336; i++)
 		words[i] = READ_ONCE(src[i]);
+	mutex_unlock(&nv_rs_kms_lock);
 	rc = nv_rs_nvkms_decode_crc32_notifier(words, comp_crc, rg_crc, out_crc);
 	kfree(words);
 	return rc;
@@ -6787,41 +6873,55 @@ static void kms_release_issuer_permissions(u64 issuer_id)
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 }
 
+static void kms_fill_legacy_ops(struct nv_rs_kms_ops *out_ops)
+{
+	memset(out_ops, 0, offsetof(struct nv_rs_kms_ops, check_fd_memory));
+	out_ops->enumerate_gpus             = kms_enumerate_gpus;
+	out_ops->set_drm_callbacks          = kms_set_drm_callbacks;
+	out_ops->open_device                = kms_open_device;
+	out_ops->close_device               = kms_close_device;
+	out_ops->get_gpu_caps               = kms_get_gpu_caps;
+	out_ops->query_connectors           = kms_query_connectors;
+	out_ops->get_edid                   = kms_get_edid;
+	out_ops->alloc_memory               = kms_alloc_memory;
+	out_ops->import_memory              = kms_import_memory;
+	out_ops->import_memory_fd           = kms_import_memory_fd;
+	out_ops->export_memory              = kms_export_memory;
+	out_ops->export_memory_fd           = kms_export_memory_fd;
+	out_ops->export_dmabuf_sgt_fd       = kms_export_dmabuf_sgt_fd;
+	out_ops->free_memory                = kms_free_memory;
+	out_ops->commit_head                = kms_commit_head;
+	out_ops->validate_mode              = kms_validate_mode;
+	out_ops->enable_vblank              = kms_enable_vblank;
+	out_ops->disable_vblank             = kms_disable_vblank;
+	out_ops->get_crc32                  = kms_get_crc32;
+	out_ops->semsurf_create             = kms_semsurf_create;
+	out_ops->semsurf_import             = kms_semsurf_import;
+	out_ops->semsurf_destroy            = kms_semsurf_destroy;
+	out_ops->semsurf_read               = kms_semsurf_read;
+	out_ops->semsurf_signal             = kms_semsurf_signal;
+	out_ops->semsurf_register_waiter    = kms_semsurf_register_waiter;
+	out_ops->semsurf_cancel_waiter      = kms_semsurf_cancel_waiter;
+	out_ops->grant_permissions          = kms_grant_permissions;
+	out_ops->revoke_permissions         = kms_revoke_permissions;
+	out_ops->release_issuer_permissions = kms_release_issuer_permissions;
+}
+
+int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops)
+{
+	if (!out_ops)
+		return -EINVAL;
+	kms_fill_legacy_ops(out_ops);
+	return 0;
+}
+EXPORT_SYMBOL(nv_rs_kms_get_ops);
+
 int nv_rs_kms_get_ops_checked(struct nv_rs_kms_ops *out_ops, size_t out_size)
 {
 	if (!out_ops || out_size != sizeof(*out_ops))
 		return -EINVAL;
-	memset(out_ops, 0, sizeof(*out_ops));
-	out_ops->enumerate_gpus          = kms_enumerate_gpus;
-	out_ops->set_drm_callbacks       = kms_set_drm_callbacks;
-	out_ops->open_device             = kms_open_device;
-	out_ops->close_device            = kms_close_device;
-	out_ops->get_gpu_caps            = kms_get_gpu_caps;
-	out_ops->query_connectors        = kms_query_connectors;
-	out_ops->get_edid                = kms_get_edid;
-	out_ops->alloc_memory            = kms_alloc_memory;
-	out_ops->import_memory           = kms_import_memory;
-	out_ops->import_memory_fd        = kms_import_memory_fd;
-	out_ops->export_memory           = kms_export_memory;
-	out_ops->export_memory_fd        = kms_export_memory_fd;
-	out_ops->export_dmabuf_sgt_fd    = kms_export_dmabuf_sgt_fd;
-	out_ops->free_memory             = kms_free_memory;
-	out_ops->commit_head             = kms_commit_head;
-	out_ops->validate_mode           = kms_validate_mode;
-	out_ops->enable_vblank           = kms_enable_vblank;
-	out_ops->disable_vblank          = kms_disable_vblank;
-	out_ops->get_crc32               = kms_get_crc32;
-	out_ops->semsurf_create          = kms_semsurf_create;
-	out_ops->semsurf_import          = kms_semsurf_import;
-	out_ops->semsurf_destroy         = kms_semsurf_destroy;
-	out_ops->semsurf_read            = kms_semsurf_read;
-	out_ops->semsurf_signal          = kms_semsurf_signal;
-	out_ops->semsurf_register_waiter = kms_semsurf_register_waiter;
-	out_ops->semsurf_cancel_waiter   = kms_semsurf_cancel_waiter;
-	out_ops->grant_permissions       = kms_grant_permissions;
-	out_ops->revoke_permissions      = kms_revoke_permissions;
-	out_ops->release_issuer_permissions = kms_release_issuer_permissions;
-	out_ops->check_fd_memory         = kms_check_fd_memory;
+	kms_fill_legacy_ops(out_ops);
+	out_ops->check_fd_memory            = kms_check_fd_memory;
 	return 0;
 }
 EXPORT_SYMBOL(nv_rs_kms_get_ops_checked);
@@ -8215,8 +8315,8 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 		    !kms_dev)
 			return -ENODEV;
 		mutex_lock(&nv_rs_kms_lock);
-		if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready ||
-		    !kms_dev->cursor_ready[req[2]]) {
+		if (kms_dev->retired || !kms_dev->disp_bar0 ||
+		    !kms_dev->hw_channels_ready || !kms_dev->cursor_ready[req[2]]) {
 			mutex_unlock(&nv_rs_kms_lock);
 			kms_close_device(kms_dev);
 			return -ENODEV;
@@ -8298,8 +8398,8 @@ static long nv_rs_modeset_move_cursor(struct nv_rs_modeset_file *f,
 		return -EOPNOTSUPP;
 	}
 	mutex_lock(&nv_rs_kms_lock);
-	if (kms_dev->disp_bar0 && kms_dev->cursor_ready[req.head] &&
-	    kms_dev->caps.cursor_channel_class != 0) {
+	if (!kms_dev->retired && kms_dev->disp_bar0 &&
+	    kms_dev->cursor_ready[req.head] && kms_dev->caps.cursor_channel_class != 0) {
 		void __iomem *cur_ctrl = kms_dev->disp_bar0 + 0x58000U +
 					 req.head * NV_UDISP_CHANNEL_STRIDE;
 		u32 pos = (((u32)(s32)req.y & 0xffffU) << 16) |
@@ -8365,7 +8465,8 @@ static long nv_rs_modeset_set_lut(struct nv_rs_modeset_file *f,
 	if (!nv_rs_modeset_get_device_info(f, req[0], NULL, NULL, NULL, &kms_dev) || !kms_dev)
 		return -ENODEV;
 	mutex_lock(&nv_rs_kms_lock);
-	if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready || !kms_dev->core_pb.cpu_va) {
+	if (kms_dev->retired || !kms_dev->disp_bar0 ||
+	    !kms_dev->hw_channels_ready || !kms_dev->core_pb.cpu_va) {
 		mutex_unlock(&nv_rs_kms_lock);
 		kms_close_device(kms_dev);
 		return -ENODEV;
@@ -8417,7 +8518,7 @@ static long nv_rs_modeset_check_lut_notifier(struct nv_rs_modeset_file *f,
 	if (!nv_rs_modeset_get_device_info(f, req[0], NULL, NULL, NULL, &kms_dev) || !kms_dev)
 		return -ENODEV;
 	mutex_lock(&nv_rs_kms_lock);
-	if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready) {
+	if (kms_dev->retired || !kms_dev->disp_bar0 || !kms_dev->hw_channels_ready) {
 		mutex_unlock(&nv_rs_kms_lock);
 		kms_close_device(kms_dev);
 		return -ENODEV;
@@ -8450,7 +8551,7 @@ static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,
 	if (!nv_rs_modeset_get_device_info(f, req[0], NULL, NULL, NULL, &kms_dev) || !kms_dev)
 		return -ENODEV;
 	mutex_lock(&nv_rs_kms_lock);
-	if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready) {
+	if (kms_dev->retired || !kms_dev->disp_bar0 || !kms_dev->hw_channels_ready) {
 		mutex_unlock(&nv_rs_kms_lock);
 		kms_close_device(kms_dev);
 		return -ENODEV;
@@ -9790,8 +9891,8 @@ static long nv_rs_modeset_set_mode(struct nv_rs_modeset_file *f,
 			return -EINVAL;
 		}
 		mutex_lock(&nv_rs_kms_lock);
-		if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready ||
-		    !kms_dev->core_pb.cpu_va) {
+		if (kms_dev->retired || !kms_dev->disp_bar0 ||
+		    !kms_dev->hw_channels_ready || !kms_dev->core_pb.cpu_va) {
 			mutex_unlock(&nv_rs_kms_lock);
 			kms_close_device(kms_dev);
 			return -ENODEV;
@@ -9871,8 +9972,8 @@ static long nv_rs_modeset_flip(struct nv_rs_modeset_file *f,
 			return -EINVAL;
 		}
 		mutex_lock(&nv_rs_kms_lock);
-		if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready ||
-		    !kms_dev->core_pb.cpu_va) {
+		if (kms_dev->retired || !kms_dev->disp_bar0 ||
+		    !kms_dev->hw_channels_ready || !kms_dev->core_pb.cpu_va) {
 			mutex_unlock(&nv_rs_kms_lock);
 			kms_close_device(kms_dev);
 			return -ENODEV;
@@ -10353,7 +10454,7 @@ static long nv_rs_modeset_set_layer_position(struct nv_rs_modeset_file *f,
 		}
 	}
 	mutex_lock(&nv_rs_kms_lock);
-	if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready) {
+	if (kms_dev->retired || !kms_dev->disp_bar0 || !kms_dev->hw_channels_ready) {
 		mutex_unlock(&nv_rs_kms_lock);
 		kms_close_device(kms_dev);
 		kfree(buf);

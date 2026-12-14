@@ -17,6 +17,7 @@ from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
 MODESET_SRC = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
+ABI_HDR = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset/nv_rs_kms_abi.h"
 
 
 def strip_c_comments(text):
@@ -56,6 +57,10 @@ class DrmExitOrder(unittest.TestCase):
         cls.stop_body = strip_c_comments(function_body(src, "nv_rs_drm_stop_and_drain_devices") or "")
         cls.init_body = strip_c_comments(function_body(src, "nv_rs_drm_init") or "")
         cls.register_body = strip_c_comments(extract_c_function(src, "static int nv_rs_drm_register_gpu("))
+        cls.drm_open_body = strip_c_comments(extract_c_function(src, "static int nv_rs_drm_open("))
+        ms_src = MODESET_SRC.read_text(encoding="utf-8")
+        cls.ms_remove_body = strip_c_comments(extract_c_function(ms_src, "static void nv_rs_ms_cb_remove("))
+        cls.ms_commit_body = strip_c_comments(extract_c_function(ms_src, "static int kms_commit_head("))
 
     def test_exit_and_stop_helper_found(self):
         self.assertTrue(self.exit_body)
@@ -116,6 +121,26 @@ class DrmExitOrder(unittest.TestCase):
         self.assertIn("nv_dev->render_only = (gpu_id == NV_RS_DRM_PLAT_GPU_ID);", body)
         self.assertIn("if (!nv_rs_drm_kms_enabled(nv_dev))", body)
         self.assertIn("driver_features &= ~(DRIVER_MODESET | DRIVER_ATOMIC);", body)
+
+    def test_remove_drains_drm_before_hw_quiesce_and_guards_commit(self):
+        rm_pos = self.ms_remove_body.find("nv_rs_drm_cbs.gpu_remove(gpu_id);")
+        q_pos = self.ms_remove_body.find("kms_quiesce_hw_locked(target);")
+        self.assertNotEqual(rm_pos, -1)
+        self.assertNotEqual(q_pos, -1)
+        self.assertLess(rm_pos, q_pos,
+                        "gpu_remove must drain DRM commits before kms_quiesce_hw_locked unmaps MMIO")
+        lock_pos = self.ms_commit_body.find("mutex_lock(&nv_rs_kms_lock);")
+        ret_pos = self.ms_commit_body.find("if (dev->retired)")
+        hw_pos = self.ms_commit_body.find("kms_hw_commit_head(dev, commit)")
+        self.assertNotEqual(lock_pos, -1)
+        self.assertLess(lock_pos, ret_pos)
+        self.assertLess(ret_pos, hw_pos)
+
+    def test_drm_open_retries_detached_render_only_slot(self):
+        body = self.drm_open_body
+        self.assertIn("nv_dev->render_only", body)
+        self.assertIn("nv_kms.check_fd_memory(nv_dev->kms_dev)", body)
+        self.assertIn("nv_kms.get_gpu_caps(nv_dev->kms_dev, &caps)", body)
 
 
 class DrmRmInstanceSelection(unittest.TestCase):
@@ -295,6 +320,209 @@ int main(void) {{
 """
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "rm_inst_probe"
+            subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(probe)],
+                input=harness,
+                text=True,
+                check=True,
+            )
+            subprocess.run([str(probe)], check=True, timeout=15)
+
+
+class ModesetExportAndOpsAbiTests(unittest.TestCase):
+    def test_retired_export_and_deferred_attach_retry(self):
+        ms_src = MODESET_SRC.read_text(encoding="utf-8")
+        retry_fn = extract_c_function(ms_src, "static void kms_retry_deferred_rm_attach(struct nv_rs_kms_device *dev)\n{")
+        check_fn = extract_c_function(ms_src, "static int kms_check_fd_memory(struct nv_rs_kms_device *dev)\n{")
+        export_fn = extract_c_function(ms_src, "static int kms_export_memory_fd(struct nv_rs_kms_device *dev,\n")
+
+        harness = f"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+
+#define NV_KMS_H_DEVICE 0x00080001U
+struct nv_rs_kms_memory {{ u32 rm_mem_handle; u8 is_vidmem; void *pages; u32 page_count; }};
+struct nv_rs_kms_mem_entry {{ struct nv_rs_kms_memory mem; }};
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+
+struct nv_rs_kms_device {{
+    u32 gpu_id;
+    u32 h_client;
+    bool retired;
+    bool rm_open;
+    bool rm_client_ready;
+    bool render_only_soc;
+}};
+
+static int nv_rs_kms_open_lock = 0;
+static int nv_rs_kms_lock = 0;
+static void mutex_lock(int *m) {{ (*m)++; }}
+static void mutex_unlock(int *m) {{ assert(*m > 0); (*m)--; }}
+
+static bool kms_is_render_only_soc(const struct nv_rs_kms_device *d) {{ return d->render_only_soc; }}
+static int nv_rs_drm_fd_memory_errno(int has_client, int render_only_soc) {{
+    return (render_only_soc && !has_client) ? -EOPNOTSUPP : 0;
+}}
+
+static bool mock_attach_succeeds = false;
+static u32 mock_attach_calls = 0;
+static u32 mock_export_ctrl_calls = 0;
+static int kms_try_attach_rm_locked(struct nv_rs_kms_device *dev) {{
+    mock_attach_calls++;
+    assert(nv_rs_kms_open_lock == 1);
+    if (!dev->retired && dev->render_only_soc && !dev->rm_open && dev->h_client == 0U && mock_attach_succeeds) {{
+        dev->rm_open = true;
+        dev->rm_client_ready = true;
+        dev->h_client = 0xc1d00009U;
+        return 0;
+    }}
+    return mock_attach_succeeds ? 0 : -EAGAIN;
+}}
+static int kms_attach_sysmem_rm_handle(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{
+    (void)d; e->mem.rm_mem_handle = 0x5555U; return 0;
+}}
+static u32 kms_rm_control(u32 hc, u32 ho, u32 cmd, void *p, u32 sz) {{
+    (void)hc; (void)ho; (void)p; (void)sz;
+    assert(cmd == 0x00003d05U);
+    assert(nv_rs_kms_open_lock == 1);
+    mock_export_ctrl_calls++;
+    return 0;
+}}
+
+{retry_fn}
+{check_fn}
+{export_fn}
+
+int main(void) {{
+    struct nv_rs_kms_mem_entry e = {{ .mem = {{ .rm_mem_handle = 0x42U }} }};
+    struct nv_rs_kms_device dev = {{ .gpu_id = 0x10U, .render_only_soc = true }};
+
+    /* 1) Detached SoC fails check_fd_memory and export_memory_fd cleanly without RM export. */
+    assert(kms_check_fd_memory(&dev) == -EOPNOTSUPP);
+    assert(kms_export_memory_fd(&dev, &e.mem, 7U) == -EOPNOTSUPP);
+    assert(mock_attach_calls == 2U && mock_export_ctrl_calls == 0U);
+
+    /* 2) Once transient attach succeeds, check_fd_memory attaches and does not re-attach twice. */
+    mock_attach_succeeds = true;
+    assert(kms_check_fd_memory(&dev) == 0);
+    assert(dev.h_client == 0xc1d00009U && dev.rm_open && mock_attach_calls == 3U);
+    assert(kms_check_fd_memory(&dev) == 0);
+    assert(mock_attach_calls == 3U);
+    assert(kms_export_memory_fd(&dev, &e.mem, 7U) == 0 && mock_export_ctrl_calls == 1U);
+
+    /* 3) Retired GV11B with h_client cleared NEVER falls through to synthetic 0 success! */
+    dev.retired = true;
+    dev.h_client = 0U;
+    dev.rm_open = false;
+    assert(kms_check_fd_memory(&dev) == -ENODEV);
+    assert(kms_export_memory_fd(&dev, &e.mem, 7U) == -ENODEV);
+    assert(mock_export_ctrl_calls == 1U);
+    assert(nv_rs_kms_open_lock == 0 && nv_rs_kms_lock == 0);
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "export_probe"
+            subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(probe)],
+                input=harness,
+                text=True,
+                check=True,
+            )
+            subprocess.run([str(probe)], check=True, timeout=15)
+
+    def test_legacy_get_ops_preserves_prefix_abi(self):
+        ms_src = MODESET_SRC.read_text(encoding="utf-8")
+        abi_src = ABI_HDR.read_text(encoding="utf-8")
+        ops_struct = extract_c_function(abi_src, "struct nv_rs_kms_ops {") + ";"
+        fill_fn = extract_c_function(ms_src, "static void kms_fill_legacy_ops(")
+        get_ops_fn = extract_c_function(ms_src, "int nv_rs_kms_get_ops(")
+        get_checked_fn = extract_c_function(ms_src, "int nv_rs_kms_get_ops_checked(")
+
+        harness = f"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef int32_t s32;
+typedef uint64_t u64;
+struct sg_table; struct module; struct nv_rs_kms_device; struct nv_rs_kms_gpu_caps;
+struct nv_rs_kms_connector_info; struct nv_rs_kms_memory; struct nv_rs_kms_head_commit;
+struct nv_rs_kms_mode_timings; struct nv_rs_kms_semsurf; struct nv_rs_kms_semsurf_waiter;
+struct nv_rs_kms_drm_callbacks;
+typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx);
+#define EXPORT_SYMBOL(x)
+
+{ops_struct}
+
+static u32 kms_enumerate_gpus(u32 *g, u32 m) {{ (void)g;(void)m; return 0; }}
+static int kms_set_drm_callbacks(const struct nv_rs_kms_drm_callbacks *c) {{ (void)c; return 0; }}
+static int kms_open_device(u32 g, struct nv_rs_kms_device **o) {{ (void)g;(void)o; return 0; }}
+static void kms_close_device(struct nv_rs_kms_device *d) {{ (void)d; }}
+static int kms_get_gpu_caps(struct nv_rs_kms_device *d, struct nv_rs_kms_gpu_caps *o) {{ (void)d;(void)o; return 0; }}
+static int kms_query_connectors(struct nv_rs_kms_device *d, struct nv_rs_kms_connector_info *o, u32 m, u32 *c) {{ (void)d;(void)o;(void)m;(void)c; return 0; }}
+static int kms_get_edid(struct nv_rs_kms_device *d, u32 dp, u8 *b, u32 l, u32 *ol) {{ (void)d;(void)dp;(void)b;(void)l;(void)ol; return 0; }}
+static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *d, u64 s, u8 bl, u8 co, u32 fl) {{ (void)d;(void)s;(void)bl;(void)co;(void)fl; return NULL; }}
+static struct nv_rs_kms_memory *kms_import_memory(struct nv_rs_kms_device *d, u64 h, u64 s) {{ (void)d;(void)h;(void)s; return NULL; }}
+static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *d, u32 f, u64 s, u8 iv) {{ (void)d;(void)f;(void)s;(void)iv; return NULL; }}
+static int kms_export_memory(struct nv_rs_kms_device *d, struct nv_rs_kms_memory *m, u64 *o) {{ (void)d;(void)m;(void)o; return 0; }}
+static int kms_export_memory_fd(struct nv_rs_kms_device *d, struct nv_rs_kms_memory *m, u32 f) {{ (void)d;(void)m;(void)f; return 0; }}
+static int kms_export_dmabuf_sgt_fd(struct nv_rs_kms_device *d, const struct sg_table *s, u64 sz, u32 f, void (*rf)(void *), void *rp, struct module *ro) {{ (void)d;(void)s;(void)sz;(void)f;(void)rf;(void)rp;(void)ro; return 0; }}
+static void kms_free_memory(struct nv_rs_kms_device *d, struct nv_rs_kms_memory *m) {{ (void)d;(void)m; }}
+static int kms_commit_head(struct nv_rs_kms_device *d, const struct nv_rs_kms_head_commit *c) {{ (void)d;(void)c; return 0; }}
+static int kms_validate_mode(struct nv_rs_kms_device *d, u32 dp, u32 ct, u32 si, const struct nv_rs_kms_mode_timings *m, u32 ff) {{ (void)d;(void)dp;(void)ct;(void)si;(void)m;(void)ff; return 0; }}
+static int kms_enable_vblank(struct nv_rs_kms_device *d, u32 h) {{ (void)d;(void)h; return 0; }}
+static void kms_disable_vblank(struct nv_rs_kms_device *d, u32 h) {{ (void)d;(void)h; }}
+static int kms_get_crc32(struct nv_rs_kms_device *d, u32 h, u32 *c, u32 *r, u32 *o) {{ (void)d;(void)h;(void)c;(void)r;(void)o; return 0; }}
+static struct nv_rs_kms_semsurf *kms_semsurf_create(struct nv_rs_kms_device *d, u64 s) {{ (void)d;(void)s; return NULL; }}
+static struct nv_rs_kms_semsurf *kms_semsurf_import(struct nv_rs_kms_device *d, u32 rc, u32 ro, u64 s) {{ (void)d;(void)rc;(void)ro;(void)s; return NULL; }}
+static void kms_semsurf_destroy(struct nv_rs_kms_device *d, struct nv_rs_kms_semsurf *ss) {{ (void)d;(void)ss; }}
+static u64 kms_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 i) {{ (void)ss;(void)i; return 0; }}
+static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 i, u64 v) {{ (void)ss;(void)i;(void)v; return 0; }}
+static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss, u64 i, u64 wv, nv_rs_kms_semsurf_cb_t cb, void *ctx, struct nv_rs_kms_semsurf_waiter **ow) {{ (void)ss;(void)i;(void)wv;(void)cb;(void)ctx;(void)ow; return 0; }}
+static bool kms_semsurf_cancel_waiter(struct nv_rs_kms_semsurf *ss, struct nv_rs_kms_semsurf_waiter *w) {{ (void)ss;(void)w; return false; }}
+static int kms_grant_permissions(struct nv_rs_kms_device *d, u64 id, s32 fd, u32 dp, u32 t) {{ (void)d;(void)id;(void)fd;(void)dp;(void)t; return 0; }}
+static int kms_revoke_permissions(struct nv_rs_kms_device *d, u64 id, u32 dp, u32 t) {{ (void)d;(void)id;(void)dp;(void)t; return 0; }}
+static void kms_release_issuer_permissions(u64 id) {{ (void)id; }}
+static int kms_check_fd_memory(struct nv_rs_kms_device *d) {{ (void)d; return 0; }}
+
+{fill_fn}
+{get_ops_fn}
+{get_checked_fn}
+
+int main(void) {{
+    struct {{
+        u8 legacy[offsetof(struct nv_rs_kms_ops, check_fd_memory)];
+        uintptr_t sentinel;
+    }} legacy_buf;
+    struct nv_rs_kms_ops ops;
+
+    legacy_buf.sentinel = (uintptr_t)0xdeadbeefU;
+    assert(nv_rs_kms_get_ops((struct nv_rs_kms_ops *)&legacy_buf) == 0);
+    assert(legacy_buf.sentinel == (uintptr_t)0xdeadbeefU);
+    assert(nv_rs_kms_get_ops_checked(&ops, sizeof(ops) - 1U) == -EINVAL);
+    memset(&ops, 0, sizeof(ops));
+    assert(nv_rs_kms_get_ops_checked(&ops, sizeof(ops)) == 0);
+    assert(ops.check_fd_memory == kms_check_fd_memory);
+    assert(ops.export_memory_fd == kms_export_memory_fd);
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "ops_abi_probe"
             subprocess.run(
                 ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(probe)],
                 input=harness,

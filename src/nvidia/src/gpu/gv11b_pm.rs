@@ -251,14 +251,16 @@ pub enum PmEvent {
     StageFailed(Gv11bStage, Fault),
     RuntimeFault(Fault),
     /// Transition from `Active` to `Idle`. Before sending `GoIdle`, the
-    /// executor must confirm partition-wide engine and MMU/DMA quiescence, and
-    /// must maintain a work-submission barrier (preventing new work submission)
-    /// across `Idle`, `PoweringOff`, `PowerCycling`, and any
-    /// `RailgateRefused(op_id)` return to `Idle`; the barrier is lifted only
-    /// after `Busy` returns the machine to `Active` (or after a fresh boot
-    /// completes with `PmAction::Ready`). The pending-fault re-check before
-    /// cutting power in `PowerOff` is a separate safeguard, not a substitute for
-    /// this pre-idle drain and barrier.
+    /// executor must have the work-submission barrier (preventing new work
+    /// submission) already closed when partition-wide engine and MMU/DMA
+    /// quiescence is confirmed—or re-confirm quiescence after closing the
+    /// barrier—so quiescence holds when `GoIdle` is sent and when power is
+    /// removed. The barrier must remain closed across `Idle`, `PoweringOff`,
+    /// `PowerCycling`, and any `RailgateRefused(op_id)` return to `Idle`, and is
+    /// lifted only after `Busy` returns the machine to `Active` (or after a
+    /// fresh boot completes with `PmAction::Ready`). The pending-fault re-check
+    /// before cutting power in `PowerOff` is a separate safeguard, not a
+    /// substitute for this pre-idle barrier and drain.
     GoIdle,
     Busy,
     Railgate,

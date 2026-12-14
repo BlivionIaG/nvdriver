@@ -228,10 +228,12 @@ fn gv11b_wpr1_read_timeout_is_distinct_from_invalid_bounds() {
     // A stale echo on the hi index also times out, after lo was read.
     let mut m = wpr_mock(0x0200_0002, 0x0203_fe00);
     assert_eq!(read_wpr1_bounds(&mut m), Err(Error::WprReadTimeout));
-    assert_eq!(
-        m.writes_to(FB_MMU_WPR_INFO).len(),
-        1 + WPR_INFO_POLLS as usize
-    );
+    let mut expected = vec![WPR_INFO_WPR1_LO];
+    expected.extend(core::iter::repeat_n(
+        WPR_INFO_WPR1_HI,
+        WPR_INFO_POLLS as usize,
+    ));
+    assert_eq!(m.writes_to(FB_MMU_WPR_INFO), expected);
 
     // Both indexes echo, but the decoded region is unaligned: invalid, not a timeout.
     let mut m = wpr_mock(0x0200_0012, 0x0203_fe03);

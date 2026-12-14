@@ -840,6 +840,7 @@ struct nv_rs_kms_device {
 	u32 h_client;
 	bool rm_open;
 	bool retired;
+	bool hw_quiesced;
 	/* RM root client plus device (0x0080) and subdevice (0x2080) are allocated;
 	 * enough for RM memory registration and FD import/export. */
 	bool rm_client_ready;
@@ -1188,20 +1189,34 @@ static void nv_rs_ms_cb_probe(const struct nv_rs_modeset_gpu_info *info)
 	up_read(&nv_rs_drm_lifecycle_rwsem);
 }
 
+static void kms_quiesce_hw_locked(struct nv_rs_kms_device *dev);
+
 static void nv_rs_ms_cb_remove(u32 gpu_id)
 {
-	struct nv_rs_kms_device *iter;
+	for (;;) {
+		struct nv_rs_kms_device *target = NULL, *iter;
 
-	mutex_lock(&nv_rs_kms_open_lock);
-	mutex_lock(&nv_rs_kms_lock);
-	list_for_each_entry(iter, &nv_rs_kms_devices, link) {
-		if (iter->gpu_id == gpu_id) {
-			iter->retired = true;
-			iter->rm_open = false;
+		mutex_lock(&nv_rs_kms_open_lock);
+		mutex_lock(&nv_rs_kms_lock);
+		list_for_each_entry(iter, &nv_rs_kms_devices, link) {
+			if (iter->gpu_id == gpu_id && !iter->retired) {
+				target = iter;
+				target->retired = true;
+				target->rm_client_ready = false;
+				break;
+			}
 		}
+		mutex_unlock(&nv_rs_kms_lock);
+		if (!target) {
+			mutex_unlock(&nv_rs_kms_open_lock);
+			break;
+		}
+		/* Keep target on nv_rs_kms_devices until kms_close_device() so
+		 * kms_revoke_dyn_bar1() still finds it, while nv_rs_kms_open_lock
+		 * pins target against concurrent free and quiesces HW while live. */
+		kms_quiesce_hw_locked(target);
+		mutex_unlock(&nv_rs_kms_open_lock);
 	}
-	mutex_unlock(&nv_rs_kms_lock);
-	mutex_unlock(&nv_rs_kms_open_lock);
 
 	down_read(&nv_rs_drm_lifecycle_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_remove)
@@ -1323,16 +1338,21 @@ static int kms_find_attached_gpu_by_rm_instance(u32 rm_device_id,
 
 	for (i = 0; i < NV_RS_KMS_MAX_GPUS; i++) {
 		u32 inst = 0;
+		int qrc;
 
 		if (attached_ids[i] == 0xffffffffU)
 			break;
 		if (attached_ids[i] == 0U)
 			continue;
 		attached_count++;
-		if (kms_query_rm_device_instance_for_client(h_client,
-							    attached_ids[i],
-							    &inst) == 0 &&
-		    inst == rm_device_id) {
+		qrc = kms_query_rm_device_instance_for_client(h_client,
+							      attached_ids[i],
+							      &inst);
+		if (qrc != 0) {
+			rc = (qrc == -ENODEV) ? -EAGAIN : qrc;
+			break;
+		}
+		if (inst == rm_device_id) {
 			*out_gpu_id = attached_ids[i];
 			rc = 0;
 			break;
@@ -2522,7 +2542,7 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 				    entry->mem.rm_mem_handle);
 			entry->mem.rm_mem_handle = 0;
 		}
-		if (dev && entry->mem.vram_token) {
+		if (dev && !dev->retired && entry->mem.vram_token) {
 			nv_rs_modeset_vram_free(dev->gpu_id, entry->mem.vram_token);
 			entry->mem.vram_token = 0;
 		}
@@ -2563,41 +2583,18 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 	kfree(entry);
 }
 
-static void kms_close_device(struct nv_rs_kms_device *dev)
+/* Caller must hold nv_rs_kms_open_lock (and NOT nv_rs_kms_lock).
+ * Safe to invoke on live GPU remove before final client close; subsequent closes
+ * observe hw_quiesced == true and skip touching hardware registers/RM state. */
+static void kms_quiesce_hw_locked(struct nv_rs_kms_device *dev)
 {
-	struct nv_rs_kms_mem_entry *entry, *tmp;
 	bool client_freed = true;
 	u32 client_h = 0;
 	int i;
 
-	if (!dev)
+	if (!dev || dev->hw_quiesced)
 		return;
-
-	/* Final close programs the same display registers a concurrent open
-	 * would initialize for a new session on this GPU.  The device is off the
-	 * list by then, so the open side cannot see it; holding the open lock
-	 * across the whole teardown makes the next open wait until the hardware
-	 * is quiet.  Openers take this lock first, and close is always entered
-	 * with no other nv_rs lock held. */
-	mutex_lock(&nv_rs_kms_open_lock);
-
-	mutex_lock(&nv_rs_kms_lock);
-	if (dev->refcount > 1) {
-		dev->refcount--;
-		mutex_unlock(&nv_rs_kms_lock);
-		mutex_unlock(&nv_rs_kms_open_lock);
-		return;
-	}
-	dev->refcount = 0;
-	list_del_init(&dev->link);
-	{
-		unsigned long flags;
-
-		spin_lock_irqsave(&nv_rs_kms_closing_lock, flags);
-		list_add_tail(&dev->closing_link, &nv_rs_kms_closing_devices);
-		spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
-	}
-	mutex_unlock(&nv_rs_kms_lock);
+	dev->hw_quiesced = true;
 
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 		atomic_set(&dev->heads[i].vblank_enabled, 0);
@@ -2614,13 +2611,6 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
 		cancel_delayed_work_sync(&dev->heads[i].vblank_work);
 	kms_cancel_vblank_waiters(dev, NULL, 0, true);
-
-	mutex_lock(&nv_rs_kms_lock);
-	list_for_each_entry_safe(entry, tmp, &dev->mem_list, link) {
-		list_del(&entry->link);
-		kms_free_memory_entry(dev, entry);
-	}
-	mutex_unlock(&nv_rs_kms_lock);
 
 	/* Quiesce the display engine before the DMA-backed push buffers are
 	 * freed.  A ring left with in-flight methods keeps the display PBDMA
@@ -2955,10 +2945,58 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		kfree(dev->session_retention);
 		dev->session_retention = NULL;
 	}
-	if (dev->rm_open && !dev->retired) {
+	mutex_lock(&nv_rs_kms_lock);
+	dev->rm_client_ready = false;
+	dev->rm_disp_ready = false;
+	dev->hw_channels_ready = false;
+	mutex_unlock(&nv_rs_kms_lock);
+	if (dev->rm_open) {
 		nv_rs_modeset_close_gpu(dev->gpu_id, NULL);
 		dev->rm_open = false;
 	}
+}
+
+static void kms_close_device(struct nv_rs_kms_device *dev)
+{
+	struct nv_rs_kms_mem_entry *entry, *tmp;
+
+	if (!dev)
+		return;
+
+	/* Final close programs the same display registers a concurrent open
+	 * would initialize for a new session on this GPU.  The device is off the
+	 * list by then, so the open side cannot see it; holding the open lock
+	 * across the whole teardown makes the next open wait until the hardware
+	 * is quiet.  Openers take this lock first, and close is always entered
+	 * with no other nv_rs lock held. */
+	mutex_lock(&nv_rs_kms_open_lock);
+
+	mutex_lock(&nv_rs_kms_lock);
+	if (dev->refcount > 1) {
+		dev->refcount--;
+		mutex_unlock(&nv_rs_kms_lock);
+		mutex_unlock(&nv_rs_kms_open_lock);
+		return;
+	}
+	dev->refcount = 0;
+	list_del_init(&dev->link);
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&nv_rs_kms_closing_lock, flags);
+		list_add_tail(&dev->closing_link, &nv_rs_kms_closing_devices);
+		spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+
+	mutex_lock(&nv_rs_kms_lock);
+	list_for_each_entry_safe(entry, tmp, &dev->mem_list, link) {
+		list_del(&entry->link);
+		kms_free_memory_entry(dev, entry);
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+
+	kms_quiesce_hw_locked(dev);
 	{
 		unsigned long flags;
 
@@ -3849,7 +3887,7 @@ static int kms_export_memory_fd(struct nv_rs_kms_device *dev,
 	u8 p[24];
 	u32 type_rm = 1U;
 	u32 h_dev = NV_KMS_H_DEVICE;
-	u32 st;
+	u32 st, h_client = 0;
 	int rc;
 
 	if (!dev || !mem)
@@ -3857,17 +3895,45 @@ static int kms_export_memory_fd(struct nv_rs_kms_device *dev,
 	rc = kms_check_fd_memory(dev);
 	if (rc)
 		return rc;
-	if (!dev->h_client)
+	mutex_lock(&nv_rs_kms_lock);
+	h_client = dev->h_client;
+	mutex_unlock(&nv_rs_kms_lock);
+	if (!h_client)
 		return 0; /* Synthetic/guest mode without RM client. */
-	if (!mem->rm_mem_handle)
-		return -EINVAL; /* CPU-backed buffer has no RM memory handle to export via 0x3d05. */
+	if (!mem->rm_mem_handle) {
+		mutex_lock(&nv_rs_kms_open_lock);
+		mutex_lock(&nv_rs_kms_lock);
+		h_client = dev->h_client;
+		if (!mem->rm_mem_handle && dev->rm_client_ready &&
+		    h_client != 0U && !dev->retired) {
+			struct nv_rs_kms_mem_entry *entry =
+				container_of(mem, struct nv_rs_kms_mem_entry, mem);
+
+			if (!entry->mem.is_vidmem && entry->mem.pages &&
+			    entry->mem.page_count > 0U) {
+				mutex_unlock(&nv_rs_kms_lock);
+				rc = kms_attach_sysmem_rm_handle(dev, entry);
+				h_client = dev->h_client;
+				mutex_unlock(&nv_rs_kms_open_lock);
+				if (rc != 0)
+					return rc;
+				goto export_fd;
+			}
+		}
+		mutex_unlock(&nv_rs_kms_lock);
+		mutex_unlock(&nv_rs_kms_open_lock);
+		if (!mem->rm_mem_handle)
+			return -EINVAL; /* CPU-backed buffer has no RM memory handle to export via 0x3d05. */
+	}
+
+export_fd:
 	memset(p, 0, sizeof(p));
 	memcpy(p + 0x00, &type_rm, 4);
 	memcpy(p + 0x04, &h_dev, 4);
 	memcpy(p + 0x08, &h_dev, 4);
 	memcpy(p + 0x0c, &mem->rm_mem_handle, 4);
 	memcpy(p + 0x10, &fd, 4);
-	st = kms_rm_control(dev->h_client, dev->h_client, 0x00003d05U, p, sizeof(p));
+	st = kms_rm_control(h_client, h_client, 0x00003d05U, p, sizeof(p));
 	return (st == 0) ? 0 : -EINVAL;
 }
 
@@ -6595,33 +6661,80 @@ static int kms_open_for_rm_device(u32 rm_device_id,
 {
 	u32 gpu_ids[NV_RS_KMS_MAX_GPUS];
 	u32 count, attached_count = 0;
-	u32 gpu_id = 0;
+	u32 gpu_id = 0, actual_inst = 0, attempt;
 	int rc;
 
 	if (!out_dev)
 		return -EINVAL;
 	*out_dev = NULL;
 
-	/* Resolve rm_device_id through RM's attached deviceInstance mapping
-	 * first so preopened GPUs never alias the wrong GPU by registry index. */
-	rc = kms_find_attached_gpu_by_rm_instance(rm_device_id, &gpu_id,
-						  &attached_count);
-	if (rc == 0)
-		return kms_open_device(gpu_id, out_dev);
+	/* Resolve rm_device_id through RM's attached deviceInstance mapping and
+	 * re-validate ownership after pinning the KMS device so an intervening
+	 * RM close/reopen cannot alias the wrong GPU. */
+	for (attempt = 0; attempt < 4U; attempt++) {
+		struct nv_rs_kms_device *cand = NULL;
+		u32 h_client = 0;
 
-	count = kms_enumerate_gpus(gpu_ids, NV_RS_KMS_MAX_GPUS);
-	if (attached_count == 0 && rm_device_id == 0 && count > 0) {
-		gpu_id = gpu_ids[0];
-		return kms_open_device(gpu_id, out_dev);
-	}
-	if (rm_device_id < count)
-		return -ENODEV;
-	if (!virtual_display)
+		attached_count = 0;
+		gpu_id = 0;
+		rc = kms_find_attached_gpu_by_rm_instance(rm_device_id, &gpu_id,
+							  &attached_count);
+		if (rc == -EAGAIN)
+			continue;
+		if (rc != 0 && rc != -ENOENT)
+			return rc;
+
+		if (rc == 0) {
+			rc = kms_open_device(gpu_id, &cand);
+			if (rc != 0)
+				return rc;
+			h_client = cand ? cand->h_client : 0U;
+			if (h_client != 0U) {
+				if (kms_query_rm_device_instance_for_client(
+					    h_client, cand->gpu_id,
+					    &actual_inst) == 0 &&
+				    actual_inst == rm_device_id) {
+					*out_dev = cand;
+					return 0;
+				}
+			} else if (kms_find_device_instance_strict(
+					   cand->gpu_id, &actual_inst) == 0 &&
+				   actual_inst == rm_device_id) {
+				*out_dev = cand;
+				return 0;
+			}
+			kms_close_device(cand);
+			continue;
+		}
+
+		count = kms_enumerate_gpus(gpu_ids, NV_RS_KMS_MAX_GPUS);
+		if (attached_count == 0 && rm_device_id == 0 && count > 0) {
+			rc = kms_open_device(gpu_ids[0], &cand);
+			if (rc != 0)
+				return rc;
+			h_client = cand ? cand->h_client : 0U;
+			if (h_client != 0U) {
+				if (kms_query_rm_device_instance_for_client(
+					    h_client, cand->gpu_id,
+					    &actual_inst) != 0 ||
+				    actual_inst != 0U) {
+					kms_close_device(cand);
+					continue;
+				}
+			}
+			*out_dev = cand;
+			return 0;
+		}
+		if (rm_device_id < count)
+			return -ENODEV;
+		if (!virtual_display)
+			return 0;
+
+		if (kms_open_device(0, out_dev) != 0)
+			*out_dev = NULL;
 		return 0;
-
-	if (kms_open_device(0, out_dev) != 0)
-		*out_dev = NULL;
-	return 0;
+	}
+	return -EAGAIN;
 }
 
 static int kms_publish_perm_grant_fd(s32 fd, u64 owner_id, u32 owner_dev_handle,

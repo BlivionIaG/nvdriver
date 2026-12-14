@@ -1832,6 +1832,11 @@ static int nv_rs_ioctl_gem_export_dmabuf_memory(struct drm_device *dev,
 		ret = -EOPNOTSUPP;
 		goto out;
 	}
+	if (nv_kms.check_fd_memory) {
+		ret = nv_kms.check_fd_memory(nv_dev->kms_dev);
+		if (ret)
+			goto out;
+	}
 	if (!try_module_get(THIS_MODULE)) {
 		ret = -ENODEV;
 		goto out;
@@ -3623,7 +3628,7 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 
 	spin_lock_init(&nv_dev->caps_lock);
 	nv_dev->gpu_id = gpu_id;
-	nv_dev->render_only = tegra_gv11b && (gpu_id == NV_RS_DRM_PLAT_GPU_ID);
+	nv_dev->render_only = (gpu_id == NV_RS_DRM_PLAT_GPU_ID);
 	/*
 	 * Render-only slots keep KMS/display disabled in nvidia_rs_drm (all
 	 * display ioctls, modeset registration, vblanks, CRC, permissions, fbdev,
@@ -3669,6 +3674,8 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 		goto err_parent;
 	}
 	nv_dev->dev->dev_private = nv_dev;
+	if (!nv_rs_drm_kms_enabled(nv_dev))
+		nv_dev->dev->driver_features &= ~(DRIVER_MODESET | DRIVER_ATOMIC);
 
 	if (nv_rs_drm_kms_enabled(nv_dev)) {
 		ret = nv_rs_setup_kms_objects(nv_dev);

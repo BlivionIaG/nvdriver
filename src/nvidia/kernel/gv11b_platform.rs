@@ -399,13 +399,18 @@ pub unsafe extern "C" fn nv_rs_gv11b_encode_bar2_bind(inst_dma: u64, out_reg: *m
 /// The HS ACR step refuses to run without it.
 ///
 /// # Safety
-/// `io`, `cfg` and `out` must be valid, aligned pointers for the duration of the call.
+/// `io`, `cfg`, `out` and `out_published` must be valid, aligned pointers for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gv11b_fb_bringup(
     io: *const Gv11bRegIo,
     cfg: *const Gv11bFbCfg,
     out: *mut Gv11bSecState,
+    out_published: *mut u8,
 ) -> i32 {
+    if out_published.is_null() {
+        return EINVAL;
+    }
+    unsafe { out_published.write(0) };
     if cfg.is_null() || !cfg.is_aligned() || out.is_null() || !out.is_aligned() {
         return EINVAL;
     }
@@ -444,6 +449,10 @@ pub unsafe extern "C" fn nv_rs_gv11b_fb_bringup(
         aperture: sys_aperture(cfg.coherent),
         priv_sec_en: sec.priv_sec_en,
     };
+    if let Err(e) = fb.validate() {
+        return fb_errno(e, &io);
+    }
+    unsafe { out_published.write(1) };
     if let Err(e) = gv11b_fb::fb_init_sysmem(&mut io, &fb) {
         return fb_errno(e, &io);
     }
@@ -492,7 +501,10 @@ fn ls_falcon<'a>(
 /// Returns `-ENOSPC` when `out_cap` is too small for the composed blob.
 ///
 /// # Safety
-/// `fw` must describe valid byte ranges; `out_blob` must be writable for `out_cap` bytes.
+/// `fw` must describe valid, initialized byte slices; `out_blob` must point to `out_cap`
+/// initialized, exclusively accessible writable bytes that do not overlap any borrowed firmware
+/// input slices in `fw`; and `out_size` must point to aligned writable storage that does not
+/// overlap `out_blob`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gv11b_compose_ls_blob(
     fw: *const Gv11bLsFw,
@@ -601,8 +613,9 @@ fn enable_gr_engine(io: &mut CbIo) -> Result<(), NvStatus> {
 /// keep the blob and instance block pinned.
 ///
 /// # Safety
-/// `io`/`out` must be valid; `acr` must be writable for `acr_len` bytes; the blob at
-/// `blob_dma` and the instance block at `inst_dma` must stay pinned and device-visible.
+/// `io`, `out` and `out_published` must be valid, aligned pointers; `acr` must be writable for
+/// `acr_len` bytes; the blob at `blob_dma` and the instance block at `inst_dma` must stay pinned
+/// and device-visible.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gv11b_acr_run_pmu(
     io: *const Gv11bRegIo,
@@ -613,7 +626,12 @@ pub unsafe extern "C" fn nv_rs_gv11b_acr_run_pmu(
     blob_size: u32,
     coherent: u8,
     out: *mut Gv11bAcrStatus,
+    out_published: *mut u8,
 ) -> i32 {
+    if out_published.is_null() {
+        return EINVAL;
+    }
+    unsafe { out_published.write(0) };
     if out.is_null() || !out.is_aligned() || blob_size == 0 {
         return EINVAL;
     }
@@ -651,13 +669,14 @@ pub unsafe extern "C" fn nv_rs_gv11b_acr_run_pmu(
             SysAperture::SystemNoncoherent
         },
     };
-    let ret = gv11b_acr::run_pmu_hs_acr(
+    let ret = gv11b_acr::run_pmu_hs_acr_with_publish(
         &mut io,
         |us| unsafe { delay(us) },
         file,
         &img,
         sec.image(),
         &inst,
+        || unsafe { out_published.write(1) },
     );
     let status = match ret {
         Ok(st) | Err(gv11b_acr::Error::AcrFailed(st)) => st,
@@ -1180,7 +1199,12 @@ mod bringup_tests {
         let mut gpu = FakeGpu::new();
         let io = regio(&mut gpu);
         let mut sec = Gv11bSecState::default();
-        assert_eq!(unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec) }, 0);
+        let mut published = 0xffu8;
+        assert_eq!(
+            unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec, &mut published) },
+            0
+        );
+        assert_eq!(published, 1);
         assert_eq!(
             sec,
             Gv11bSecState {
@@ -1199,7 +1223,12 @@ mod bringup_tests {
         let mut gpu = FakeGpu::new();
         gpu.wpr_info = [0, 0, 2, 3];
         let io = regio(&mut gpu);
-        assert_eq!(unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec) }, 0);
+        let mut published = 0xffu8;
+        assert_eq!(
+            unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec, &mut published) },
+            0
+        );
+        assert_eq!(published, 1);
         assert_eq!((sec.wpr1_valid, sec.wpr1_start, sec.wpr1_end), (0, 0, 0));
     }
 
@@ -1210,10 +1239,12 @@ mod bringup_tests {
             gpu.regs.insert(PRI_RINGMASTER_START_RESULTS, start_results);
             let io = regio(&mut gpu);
             let mut sec = Gv11bSecState::default();
+            let mut published = 0xffu8;
             assert_eq!(
-                unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec) },
+                unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec, &mut published) },
                 EIO
             );
+            assert_eq!(published, 0);
             assert!(
                 !gpu.reads.contains(&gv11b_acr::FUSE_OPT_PRIV_SEC_EN),
                 "security state must not be read when privring connectivity fails"
@@ -1235,12 +1266,26 @@ mod bringup_tests {
             gpu.regs.insert(reg, u32::MAX);
             let io = regio(&mut gpu);
             let mut sec = Gv11bSecState::default();
+            let mut published = 0xffu8;
             assert_eq!(
-                unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec) },
+                unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec, &mut published) },
                 EIO
             );
+            assert_eq!(published, 0);
             assert!(gpu.wrote(FB_NISO_FLUSH).is_empty());
         }
+
+        // Failure after FB_NISO_FLUSH_SYSMEM_ADDR keeps published == 1.
+        let mut gpu = FakeGpu::new();
+        gpu.fail_write = Some(0x10_0ccc);
+        let io = regio(&mut gpu);
+        let mut sec = Gv11bSecState::default();
+        let mut published = 0xffu8;
+        assert_eq!(
+            unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec, &mut published) },
+            ENODEV
+        );
+        assert_eq!(published, 1);
 
         // PRI error in WPR1 bounds must fail with -EIO rather than reporting wpr1_valid = 0.
         let mut gpu = FakeGpu::new();
@@ -1248,19 +1293,23 @@ mod bringup_tests {
         gpu.wpr_info[3] = 0xbad0_0003;
         let io = regio(&mut gpu);
         let mut sec = Gv11bSecState::default();
+        let mut published = 0xffu8;
         assert_eq!(
-            unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec) },
+            unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec, &mut published) },
             EIO
         );
+        assert_eq!(published, 1);
 
         let mut gpu = FakeGpu::new();
         gpu.fail_read = Some(PRI_RINGMASTER_START_RESULTS);
         let io = regio(&mut gpu);
         let mut sec = Gv11bSecState::default();
+        let mut published = 0xffu8;
         assert_eq!(
-            unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec) },
+            unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec, &mut published) },
             ENODEV
         );
+        assert_eq!(published, 0);
     }
 
     #[test]
@@ -1269,18 +1318,22 @@ mod bringup_tests {
         gpu.fail_read = Some(gv11b_acr::FUSE_OPT_PRIV_SEC_EN);
         let io = regio(&mut gpu);
         let mut sec = Gv11bSecState::default();
+        let mut published = 0xffu8;
         assert_eq!(
-            unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec) },
+            unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec, &mut published) },
             ENODEV
         );
+        assert_eq!(published, 0);
 
         let mut gpu = FakeGpu::new();
         gpu.privring_stuck = true;
         let io = regio(&mut gpu);
+        let mut published = 0xffu8;
         assert_eq!(
-            unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec) },
+            unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec, &mut published) },
             ETIMEDOUT
         );
+        assert_eq!(published, 0);
 
         let mut gpu = FakeGpu::new();
         let mut io = regio(&mut gpu);
@@ -1288,21 +1341,28 @@ mod bringup_tests {
             flush_dma: 0x80,
             ..FB_CFG
         };
+        let mut published = 0xffu8;
         assert_eq!(
-            unsafe { nv_rs_gv11b_fb_bringup(&io, &bad_cfg, &mut sec) },
+            unsafe { nv_rs_gv11b_fb_bringup(&io, &bad_cfg, &mut sec, &mut published) },
+            EINVAL
+        );
+        assert_eq!(published, 0);
+        assert!(gpu.wrote(FB_NISO_FLUSH).is_empty());
+        assert_eq!(
+            unsafe { nv_rs_gv11b_fb_bringup(&io, ptr::null(), &mut sec, &mut published) },
             EINVAL
         );
         assert_eq!(
-            unsafe { nv_rs_gv11b_fb_bringup(&io, ptr::null(), &mut sec) },
+            unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, ptr::null_mut(), &mut published) },
             EINVAL
         );
         assert_eq!(
-            unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, ptr::null_mut()) },
+            unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec, ptr::null_mut()) },
             EINVAL
         );
         io.write32 = None;
         assert_eq!(
-            unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec) },
+            unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec, &mut published) },
             EINVAL
         );
         let no_delay = Gv11bRegIo {
@@ -1310,11 +1370,11 @@ mod bringup_tests {
             ..regio(&mut gpu)
         };
         assert_eq!(
-            unsafe { nv_rs_gv11b_fb_bringup(&no_delay, &FB_CFG, &mut sec) },
+            unsafe { nv_rs_gv11b_fb_bringup(&no_delay, &FB_CFG, &mut sec, &mut published) },
             EINVAL
         );
         assert_eq!(
-            unsafe { nv_rs_gv11b_fb_bringup(ptr::null(), &FB_CFG, &mut sec) },
+            unsafe { nv_rs_gv11b_fb_bringup(ptr::null(), &FB_CFG, &mut sec, &mut published) },
             EINVAL
         );
     }
@@ -1337,7 +1397,12 @@ mod bringup_tests {
             ..regio(&mut gpu)
         };
         let mut sec = Gv11bSecState::default();
-        assert_eq!(unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec) }, 0);
+        let mut published = 0xffu8;
+        assert_eq!(
+            unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec, &mut published) },
+            0
+        );
+        assert_eq!(published, 1);
         assert_eq!(DELAY_CALLS.load(Ordering::Relaxed), 0);
 
         // Multi-poll clear invokes 500 us delay between attempts.
@@ -1348,7 +1413,12 @@ mod bringup_tests {
             delay_us: Some(record_delay),
             ..regio(&mut gpu)
         };
-        assert_eq!(unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec) }, 0);
+        let mut published = 0xffu8;
+        assert_eq!(
+            unsafe { nv_rs_gv11b_fb_bringup(&io, &FB_CFG, &mut sec, &mut published) },
+            0
+        );
+        assert_eq!(published, 1);
         assert_eq!(DELAY_CALLS.load(Ordering::Relaxed), 2);
         assert_eq!(
             LAST_DELAY_US.load(Ordering::Relaxed),
@@ -1361,7 +1431,8 @@ mod bringup_tests {
         let blob_dma = 0x1_2340_0000u64;
         let inst_dma = 0x1_2345_0000u64;
         let mut status = Gv11bAcrStatus::default();
-        let run = |gpu: &mut FakeGpu, status: &mut Gv11bAcrStatus| {
+        let run = |gpu: &mut FakeGpu, status: &mut Gv11bAcrStatus, published: &mut u8| {
+            *published = 0xff;
             let io = regio(gpu);
             let mut file = acr_file();
             unsafe {
@@ -1374,12 +1445,15 @@ mod bringup_tests {
                     0x2_4000,
                     1,
                     status,
+                    published,
                 )
             }
         };
 
         let mut gpu = FakeGpu::new();
-        assert_eq!(run(&mut gpu, &mut status), 0);
+        let mut published = 0u8;
+        assert_eq!(run(&mut gpu, &mut status, &mut published), 0);
+        assert_eq!(published, 1);
         assert_eq!(status, Gv11bAcrStatus::default());
         assert_eq!(
             gpu.wrote(gr_golden::PMC_ENABLE),
@@ -1405,17 +1479,20 @@ mod bringup_tests {
         let mut gpu = FakeGpu::new();
         gpu.regs
             .insert(gr_golden::PMC_ENABLE, gr_golden::PMC_ENABLE_GR);
-        assert_eq!(run(&mut gpu, &mut status), 0);
+        assert_eq!(run(&mut gpu, &mut status, &mut published), 0);
+        assert_eq!(published, 1);
         assert!(gpu.wrote(gr_golden::PMC_ENABLE).is_empty());
 
         let mut gpu = FakeGpu::new();
         gpu.mailbox0_after = 0x12;
-        assert_eq!(run(&mut gpu, &mut status), EIO);
+        assert_eq!(run(&mut gpu, &mut status, &mut published), EIO);
+        assert_eq!(published, 1);
         assert_eq!(status.mailbox0, 0x12);
 
         let mut gpu = FakeGpu::new();
         gpu.regs.insert(gv11b_acr::FUSE_OPT_PRIV_SEC_EN, 0);
-        assert_eq!(run(&mut gpu, &mut status), EOPNOTSUPP);
+        assert_eq!(run(&mut gpu, &mut status, &mut published), EOPNOTSUPP);
+        assert_eq!(published, 0);
         assert!(
             gpu.wrote(PMU_ENGINE).is_empty(),
             "PMU untouched without priv_sec"
@@ -1423,71 +1500,103 @@ mod bringup_tests {
 
         let mut gpu = FakeGpu::new();
         gpu.halt = false;
-        assert_eq!(run(&mut gpu, &mut status), ETIMEDOUT);
+        assert_eq!(run(&mut gpu, &mut status, &mut published), ETIMEDOUT);
+        assert_eq!(published, 1);
 
         let mut gpu = FakeGpu::new();
         gpu.halt = false;
         gpu.drop_engine_reset = true;
         assert_eq!(
-            run(&mut gpu, &mut status),
+            run(&mut gpu, &mut status, &mut published),
             EBUSY,
             "unquiesced PMU keeps DMA pinned"
         );
+        assert_eq!(published, 1);
 
         // PRI error readbacks on PMU_ENGINE also fail with -EBUSY even if bit 0 is set.
         for bad in [0xbad0_0001u32, 0xbadf_0001, 0xffff_ffff] {
             let mut gpu = FakeGpu::new();
             gpu.halt = false;
             gpu.engine_readback_override = Some(bad);
-            assert_eq!(run(&mut gpu, &mut status), EBUSY);
+            assert_eq!(run(&mut gpu, &mut status, &mut published), EBUSY);
+            assert_eq!(published, 1);
         }
 
         // Initial PRI error on PMU_ENGINE during post-start reset must fail with -EBUSY without writing back.
         let mut gpu = FakeGpu::new();
         gpu.halt = false;
         gpu.engine_post_start_override = Some(0xbad0_0000);
-        assert_eq!(run(&mut gpu, &mut status), EBUSY);
+        assert_eq!(run(&mut gpu, &mut status, &mut published), EBUSY);
+        assert_eq!(published, 1);
         assert_eq!(gpu.wrote(PMU_ENGINE), [1, 0]);
 
         // PRI error readback on PMU_CPUCTL must trigger assert_pmu_reset (-EIO if reset confirmed, -EBUSY if not).
         for bad in [u32::MAX, 0xbad0_0010u32] {
             let mut gpu = FakeGpu::new();
             gpu.cpuctl_after_start_override = Some(bad);
-            assert_eq!(run(&mut gpu, &mut status), EIO);
+            assert_eq!(run(&mut gpu, &mut status, &mut published), EIO);
+            assert_eq!(published, 1);
             assert_eq!(gpu.wrote(PMU_ENGINE), [1, 0, 1]);
 
             let mut gpu = FakeGpu::new();
             gpu.cpuctl_after_start_override = Some(bad);
             gpu.drop_engine_reset = true;
-            assert_eq!(run(&mut gpu, &mut status), EBUSY);
+            assert_eq!(run(&mut gpu, &mut status, &mut published), EBUSY);
+            assert_eq!(published, 1);
         }
 
         // Ordinary 0x1 readback confirms reset (-ETIMEDOUT, not -EBUSY).
         let mut gpu = FakeGpu::new();
         gpu.halt = false;
         gpu.engine_readback_override = Some(0x1);
-        assert_eq!(run(&mut gpu, &mut status), ETIMEDOUT);
+        assert_eq!(run(&mut gpu, &mut status, &mut published), ETIMEDOUT);
+        assert_eq!(published, 1);
 
         // PMC_ENABLE remaining clear on post-write readback fails with -EIO before PMU start.
         let mut gpu = FakeGpu::new();
         gpu.pmc_enable_sticky_zero = true;
-        assert_eq!(run(&mut gpu, &mut status), EIO);
+        assert_eq!(run(&mut gpu, &mut status, &mut published), EIO);
+        assert_eq!(published, 0);
         assert!(gpu.wrote(PMU_CPUCTL).is_empty());
 
         // PRI error values on initial or post-write PMC_ENABLE readback fail with -EIO before PMU start.
         for bad in [0xbad0_1000u32, 0xffff_ffff] {
             let mut gpu = FakeGpu::new();
             gpu.regs.insert(gr_golden::PMC_ENABLE, bad);
-            assert_eq!(run(&mut gpu, &mut status), EIO);
+            assert_eq!(run(&mut gpu, &mut status, &mut published), EIO);
+            assert_eq!(published, 0);
             assert!(gpu.wrote(gr_golden::PMC_ENABLE).is_empty());
             assert!(gpu.wrote(PMU_CPUCTL).is_empty());
 
             let mut gpu = FakeGpu::new();
             gpu.pmc_enable_readback_override = Some(bad);
-            assert_eq!(run(&mut gpu, &mut status), EIO);
+            assert_eq!(run(&mut gpu, &mut status, &mut published), EIO);
+            assert_eq!(published, 0);
             assert_eq!(gpu.wrote(gr_golden::PMC_ENABLE), [gr_golden::PMC_ENABLE_GR]);
             assert!(gpu.wrote(PMU_CPUCTL).is_empty());
         }
+
+        // Failures in reset_pmu, check_hwcfg, or pre-PMU_NEW_INSTBLK writes keep published == 0.
+        let mut gpu = FakeGpu::new();
+        gpu.regs.insert(PMU_ENGINE, 0xbad0_0000);
+        assert_eq!(run(&mut gpu, &mut status, &mut published), EIO);
+        assert_eq!(published, 0);
+
+        let mut gpu = FakeGpu::new();
+        gpu.regs.insert(PMU_HWCFG, 0x2b | (0x40 << 9));
+        assert_eq!(run(&mut gpu, &mut status, &mut published), EINVAL);
+        assert_eq!(published, 0);
+
+        let mut gpu = FakeGpu::new();
+        gpu.regs.insert(0x10_a048, u32::MAX);
+        assert_eq!(run(&mut gpu, &mut status, &mut published), EIO);
+        assert_eq!(published, 0);
+
+        // Once PMU_NEW_INSTBLK write is attempted, published == 1 even if that write fails.
+        let mut gpu = FakeGpu::new();
+        gpu.fail_write = Some(0x10_a480);
+        assert_eq!(run(&mut gpu, &mut status, &mut published), ENODEV);
+        assert_eq!(published, 1);
 
         let mut gpu = FakeGpu::new();
         let io = regio(&mut gpu);
@@ -1495,15 +1604,42 @@ mod bringup_tests {
         let (p, n) = (file.as_mut_ptr(), file.len());
         unsafe {
             assert_eq!(
-                nv_rs_gv11b_acr_run_pmu(&io, p, n, inst_dma, blob_dma, 0, 1, &mut status),
+                nv_rs_gv11b_acr_run_pmu(&io, p, n, inst_dma, blob_dma, 0, 1, &mut status, &mut published),
                 EINVAL
             );
+            assert_eq!(published, 0);
             assert_eq!(
-                nv_rs_gv11b_acr_run_pmu(&io, p, n, inst_dma + 0x800, blob_dma, 1, 1, &mut status),
+                nv_rs_gv11b_acr_run_pmu(
+                    &io,
+                    p,
+                    n,
+                    inst_dma + 0x800,
+                    blob_dma,
+                    1,
+                    1,
+                    &mut status,
+                    &mut published
+                ),
                 EINVAL
             );
+            assert_eq!(published, 0);
             assert_eq!(
-                nv_rs_gv11b_acr_run_pmu(&io, p, 16, inst_dma, blob_dma, 1, 1, &mut status),
+                nv_rs_gv11b_acr_run_pmu(&io, p, 16, inst_dma, blob_dma, 1, 1, &mut status, &mut published),
+                EINVAL
+            );
+            assert_eq!(published, 0);
+            assert_eq!(
+                nv_rs_gv11b_acr_run_pmu(
+                    &io,
+                    p,
+                    n,
+                    inst_dma,
+                    blob_dma,
+                    1,
+                    1,
+                    &mut status,
+                    ptr::null_mut()
+                ),
                 EINVAL
             );
             let no_delay = Gv11bRegIo {
@@ -1511,9 +1647,20 @@ mod bringup_tests {
                 ..regio(&mut gpu)
             };
             assert_eq!(
-                nv_rs_gv11b_acr_run_pmu(&no_delay, p, n, inst_dma, blob_dma, 1, 1, &mut status),
+                nv_rs_gv11b_acr_run_pmu(
+                    &no_delay,
+                    p,
+                    n,
+                    inst_dma,
+                    blob_dma,
+                    1,
+                    1,
+                    &mut status,
+                    &mut published
+                ),
                 EINVAL
             );
+            assert_eq!(published, 0);
         }
     }
 

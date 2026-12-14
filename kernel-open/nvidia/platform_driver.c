@@ -182,6 +182,7 @@ struct device {
     void *pm_domain;
     void *mock_inst_cpu;
     dma_addr_t mock_inst_dma;
+    size_t mock_inst_alloc_size;
     int mock_inst_allocs;
     int mock_inst_frees;
     bool mock_free_saw_bar2_unbound;
@@ -261,6 +262,7 @@ static void *dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma
     if (!dev->mock_inst_cpu || size > NV_RS_GV11B_INST_BLOCK_BYTES)
         return NULL;
     *dma_handle = dev->mock_inst_dma;
+    dev->mock_inst_alloc_size = size;
     dev->mock_inst_allocs++;
     return dev->mock_inst_cpu;
 }
@@ -286,7 +288,11 @@ static void dma_free_coherent(struct device *dev, size_t size, void *cpu_addr, d
             return;
         }
     }
-    if (dev->mock_inst_frees < dev->mock_inst_allocs) {
+    if (dev->mock_inst_frees < dev->mock_inst_allocs &&
+        dev->mock_inst_cpu &&
+        cpu_addr == dev->mock_inst_cpu &&
+        dma_handle == dev->mock_inst_dma &&
+        size == dev->mock_inst_alloc_size) {
         nv_rs_mock_record_dma_free(dev);
         dev->mock_inst_frees++;
     }
@@ -455,6 +461,7 @@ static int nv_rs_mock_hwmon_registered;
 struct nv_rs_mock_bringup {
     int fb_calls, compose_calls, acr_calls, gr_calls;
     int fb_rc, compose_rc, acr_rc, gr_rc;
+    bool fb_publish, acr_publish;
     bool fb_regio_ok, acr_regio_ok, gr_regio_ok;
     bool fb_saw_rmapi_unregistered, acr_saw_rmapi_unregistered, gr_saw_rmapi_unregistered;
     struct nv_rs_gv11b_fb_cfg fb_cfg;
@@ -483,15 +490,21 @@ static bool nv_rs_mock_regio_roundtrip(const struct nv_rs_gv11b_regio *io, u32 p
 }
 static int nv_rs_gv11b_fb_bringup(const struct nv_rs_gv11b_regio *io,
                                   const struct nv_rs_gv11b_fb_cfg *cfg,
-                                  struct nv_rs_gv11b_sec_state *out)
+                                  struct nv_rs_gv11b_sec_state *out,
+                                  u8 *out_published)
 {
     nv_rs_mock_bringup.fb_calls++;
+    if (!out_published)
+        return -EINVAL;
+    *out_published = 0U;
     if (!cfg || !out)
         return -EINVAL;
     nv_rs_mock_bringup.fb_saw_rmapi_unregistered =
         (nv_rs_mock_rmapi_registered == 0 && nv_rs_mock_hwmon_registered == 0);
     nv_rs_mock_bringup.fb_regio_ok = nv_rs_mock_regio_roundtrip(io, 0x5a5a0001U);
     nv_rs_mock_bringup.fb_cfg = *cfg;
+    if (nv_rs_mock_bringup.fb_publish)
+        *out_published = 1U;
     if (nv_rs_mock_bringup.fb_rc < 0)
         return nv_rs_mock_bringup.fb_rc;
     *out = nv_rs_mock_bringup.sec;
@@ -515,11 +528,14 @@ static int nv_rs_gv11b_compose_ls_blob(const struct nv_rs_gv11b_ls_fw *fw,
 }
 static int nv_rs_gv11b_acr_run_pmu(const struct nv_rs_gv11b_regio *io, u8 *acr, size_t acr_len,
                                    u64 inst_dma, u64 blob_dma, u32 blob_size, u8 coherent,
-                                   struct nv_rs_gv11b_acr_status *out)
+                                   struct nv_rs_gv11b_acr_status *out, u8 *out_published)
 {
     const struct firmware *fw = nv_rs_mock_fw_table[NV_RS_GV11B_FW_ACR];
 
     nv_rs_mock_bringup.acr_calls++;
+    if (!out_published)
+        return -EINVAL;
+    *out_published = 0U;
     if (!out || !acr)
         return -EINVAL;
     nv_rs_mock_bringup.acr_saw_rmapi_unregistered =
@@ -531,6 +547,8 @@ static int nv_rs_gv11b_acr_run_pmu(const struct nv_rs_gv11b_regio *io, u8 *acr, 
     nv_rs_mock_bringup.acr_blob_dma = blob_dma;
     nv_rs_mock_bringup.acr_blob_size = blob_size;
     nv_rs_mock_bringup.acr_coherent = coherent;
+    if (nv_rs_mock_bringup.acr_publish)
+        *out_published = 1U;
     if (nv_rs_mock_bringup.acr_rc == 0 || nv_rs_mock_bringup.acr_rc == -EIO)
         *out = nv_rs_mock_bringup.acr_status;
     return nv_rs_mock_bringup.acr_rc;
@@ -898,13 +916,14 @@ extern int nv_rs_gv11b_validate_netlist(const u8 *bytes, size_t len, u32 *out_re
 extern int nv_rs_gv11b_encode_bar2_bind(u64 inst_dma, u32 *out_reg);
 extern int nv_rs_gv11b_fb_bringup(const struct nv_rs_gv11b_regio *io,
                                   const struct nv_rs_gv11b_fb_cfg *cfg,
-                                  struct nv_rs_gv11b_sec_state *out);
+                                  struct nv_rs_gv11b_sec_state *out,
+                                  u8 *out_published);
 extern int nv_rs_gv11b_compose_ls_blob(const struct nv_rs_gv11b_ls_fw *fw,
                                        u64 wpr_start, u64 wpr_end,
                                        u8 *out_blob, size_t out_cap, u32 *out_size);
 extern int nv_rs_gv11b_acr_run_pmu(const struct nv_rs_gv11b_regio *io, u8 *acr, size_t acr_len,
                                    u64 inst_dma, u64 blob_dma, u32 blob_size, u8 coherent,
-                                   struct nv_rs_gv11b_acr_status *out);
+                                   struct nv_rs_gv11b_acr_status *out, u8 *out_published);
 extern int nv_rs_gv11b_gr_bringup(const struct nv_rs_gv11b_regio *io,
                                   struct nv_rs_gv11b_gr_state *out);
 extern int nv_rs_gv11b_dvfs_hwmon_sample(u32 gpc_khz, u32 power_cap_mw,
@@ -1931,6 +1950,7 @@ int nv_rs_platform_fb_bringup(struct nv_rs_platform_gpu *g)
 {
     struct nv_rs_gv11b_regio io;
     struct nv_rs_gv11b_fb_cfg cfg;
+    u8 published = 0;
     int err;
 
     if (!g || !g->pdev)
@@ -1939,6 +1959,8 @@ int nv_rs_platform_fb_bringup(struct nv_rs_platform_gpu *g)
         return -ENODEV;
     if (g->fb_ready)
         return 0;
+    if (g->pdev->dev.pm_domain && !g->genpd_nb_registered && !g->rst_gpu)
+        return -EOPNOTSUPP;
     err = nv_rs_platform_dma_alloc(g, NV_RS_GV11B_FB_PAGE_BYTES, &g->fb_flush_rec,
                                    &g->fb_flush_cpu, &g->fb_flush_dma);
     if (!err)
@@ -1957,9 +1979,10 @@ int nv_rs_platform_fb_bringup(struct nv_rs_platform_gpu *g)
     cfg.coherent = g->dma_coherent ? 1U : 0U;
     nv_rs_platform_regio(g, &io);
     memset(&g->sec, 0, sizeof(g->sec));
-    /* On failure the pages stay owned by g: FB may already point at them. */
-    g->fb_dma_published = true;
-    err = nv_rs_gv11b_fb_bringup(&io, &cfg, &g->sec);
+    /* Set only once Rust actually programs FB/MMU registers with these DMA addresses. */
+    err = nv_rs_gv11b_fb_bringup(&io, &cfg, &g->sec, &published);
+    if (published)
+        g->fb_dma_published = true;
     if (err < 0) {
         dev_err(&g->pdev->dev, "nvidia_rs: GV11B privring/FB/MMU init failed (%d)\n", err);
         return err;
@@ -1981,6 +2004,7 @@ int nv_rs_platform_acr_bringup(struct nv_rs_platform_gpu *g)
     struct nv_rs_gv11b_ls_fw ls;
     u64 wpr_bytes;
     u8 *acr_copy;
+    u8 published = 0;
     int err;
 
     if (!g || !g->pdev)
@@ -2041,11 +2065,12 @@ int nv_rs_platform_acr_bringup(struct nv_rs_platform_gpu *g)
     nv_rs_platform_regio(g, &io);
     memset(&g->acr_status, 0, sizeof(g->acr_status));
     /* writel() orders the coherent blob/instance-block stores before the PMU starts. */
-    g->acr_dma_published = true;
     err = nv_rs_gv11b_acr_run_pmu(&io, acr_copy, fw[NV_RS_GV11B_FW_ACR]->size,
                                   (u64)g->pmu_inst_dma, (u64)g->acr_blob_dma, g->acr_blob_size,
-                                  g->dma_coherent ? 1U : 0U, &g->acr_status);
+                                  g->dma_coherent ? 1U : 0U, &g->acr_status, &published);
     kvfree(acr_copy);
+    if (published)
+        g->acr_dma_published = true;
     if (err == -EBUSY) {
         g->acr_dma_pinned = true;
         dev_crit(&g->pdev->dev,
@@ -2223,6 +2248,12 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
         err = dev_pm_genpd_add_notifier(dev, &g->genpd_nb);
         if (err == 0) {
             g->genpd_nb_registered = true;
+        } else if (tegra_gv11b_bringup >= 3U && !g->rst_gpu) {
+            dev_err(dev,
+                    "nvidia_rs: GV11B genpd notifier registration failed (%d); refusing bringup=%u without stop confirmation\n",
+                    err, tegra_gv11b_bringup);
+            g->genpd_nb_registered = false;
+            goto fail_power;
         } else {
             dev_warn(dev, "nvidia_rs: GV11B genpd notifier registration failed (%d)\n", err);
             g->genpd_nb_registered = false;

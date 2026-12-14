@@ -74,6 +74,18 @@ pub struct Gv11bFbSysmem {
     pub priv_sec_en: bool,
 }
 
+impl Gv11bFbSysmem {
+    /// Validates the sysmem aperture and alignment/range of every FB/MMU DMA
+    /// address before any hardware register is written.
+    pub fn validate(&self) -> Result<(), Error> {
+        sys_aperture(self.aperture)?;
+        check_addr(self.flush_phys, FLUSH_ALIGN)?;
+        check_addr(self.debug_wr_phys, PAGE_ALIGN)?;
+        check_addr(self.debug_rd_phys, PAGE_ALIGN)?;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gv11bFaultEntry {
     pub inst_lo: u32,
@@ -124,6 +136,9 @@ fn poll<R: RegisterIo>(
 
 fn set_bits<R: RegisterIo>(io: &mut R, reg: u32, mask: u32, bits: u32) -> Result<(), Error> {
     let value = io.read32(reg)?;
+    if crate::gpu::gv11b_acr::is_pri_error(value) {
+        return Err(Error::Io(NvStatus(0xffff)));
+    }
     io.write32(reg, (value & !mask) | bits)?;
     Ok(())
 }
@@ -161,10 +176,8 @@ fn debug_buffer(phys: u64, aperture: u32) -> u32 {
 /// (keeping `SYS_NCOH` atomic capability in L2 mode for both system apertures).
 /// Every input is validated before the first register write.
 pub fn fb_init_sysmem<R: RegisterIo>(io: &mut R, cfg: &Gv11bFbSysmem) -> Result<(), Error> {
+    cfg.validate()?;
     let aperture = sys_aperture(cfg.aperture)?;
-    check_addr(cfg.flush_phys, FLUSH_ALIGN)?;
-    check_addr(cfg.debug_wr_phys, PAGE_ALIGN)?;
-    check_addr(cfg.debug_rd_phys, PAGE_ALIGN)?;
 
     io.write32(FB_NISO_FLUSH_SYSMEM_ADDR, (cfg.flush_phys >> 8) as u32)?;
     io.write32(FB_MMU_DEBUG_WR, debug_buffer(cfg.debug_wr_phys, aperture))?;
@@ -481,6 +494,25 @@ mod tests {
             Err(Error::Io(NvStatus(0x65)))
         );
         assert_eq!(io.writes(), 2);
+    }
+
+    #[test]
+    fn gv11b_fb_set_bits_rejects_pri_errors_without_writeback() {
+        for reg in [FB_MMU_CTRL, FB_HSHUB_NUM_ACTIVE_LTCS] {
+            for bad in [0xffff_ffffu32, 0xbad0_0001] {
+                let mut io = Mock::new().with(reg, bad);
+                assert_eq!(
+                    fb_init_sysmem(&mut io, &sysmem(Aperture::SystemCoherent, false)),
+                    Err(Error::Io(NvStatus(0xffff)))
+                );
+                assert!(
+                    !io.ops()
+                        .iter()
+                        .any(|op| matches!(op, Some(Op::W(r, _)) if *r == reg)),
+                    "PRI fault 0x{bad:08x} on 0x{reg:06x} must not emit writeback"
+                );
+            }
+        }
     }
 
     #[test]

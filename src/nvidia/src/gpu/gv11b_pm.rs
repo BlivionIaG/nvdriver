@@ -362,8 +362,15 @@ pub enum PmAction {
     None,
     /// Remove partition power (railgate entry); report completion with `op_id`.
     /// Before cutting hardware power, the executor must re-check `state()` for
-    /// `pending_pin: Some(_)` or `pending_fatal: Some(_)` and refuse with
-    /// `RailgateRefused(op_id)` if either is set.
+    /// `pending_pin: Some(_)` or `pending_fatal: Some(_)`:
+    /// - If either is set and the partition remains in its original drained
+    ///   state (no hardware state mutated), refuse cleanly with
+    ///   `RailgateRefused(op_id)` (which resolves a quiesced-only `pending_fatal`
+    ///   to `Failed(fatal)` / `PmAction::Abort(fatal)` without a pin).
+    /// - If railgate preparation may already have altered hardware state or
+    ///   compromised quiescence (including when only a quiesced fatal fault is
+    ///   pending), deliver `PowerOffFailed(op_id)` instead so DMA stays pinned
+    ///   under `Fault::PowerOffFailed` until `PlatformResetDone(reset_id)`.
     PowerOff(u64),
     /// Power-cycle the partition for replay recovery:
     ///

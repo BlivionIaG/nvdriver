@@ -1578,7 +1578,9 @@ static void nv_rs_platform_reclaim_retained_for(struct device *dev, bool force_s
 }
 
 static void nv_rs_platform_free_bringup_dma(struct nv_rs_platform_gpu *g, bool stop_confirmed);
+#if defined(CONFIG_PM_GENERIC_DOMAINS) || defined(NV_RS_PLATFORM_HOST_FIXTURE)
 static void nv_rs_genpd_pd_dev_destroy(struct device *pd_dev, bool added);
+#endif
 
 static bool nv_rs_platform_genpd_watch_teardown_locked(struct nv_rs_genpd_watch *w)
 {

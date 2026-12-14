@@ -474,6 +474,16 @@ pub unsafe extern "C" fn nv_rs_gv11b_fb_bringup(
     0
 }
 
+const FALCON_MEM_WINDOW: u32 = 64 * 1024;
+const LS_BLOCK: u32 = 256;
+
+fn align_ls_block(len: usize) -> Option<u32> {
+    u32::try_from(len)
+        .ok()?
+        .checked_add(LS_BLOCK - 1)
+        .map(|v| v & !(LS_BLOCK - 1))
+}
+
 /// Splits `fecs.bin`/`gpccs.bin` into its bootloader and pairs it with the
 /// netlist inst/data regions and the 108-byte LS signature.
 fn ls_falcon<'a>(
@@ -485,12 +495,27 @@ fn ls_falcon<'a>(
     data_id: u32,
 ) -> Option<LsFalconFw<'a>> {
     let desc = gv11b_fw::parse_falcon_desc(file).ok()?;
+    let bootloader = desc.bootloader(file)?;
+    let inst = net.get(inst_id)?.bytes;
+    let data = net.get(data_id)?.bytes;
+    let bl_padded = align_ls_block(bootloader.len())?;
+    let inst_padded = align_ls_block(inst.len())?;
+    let data_padded = align_ls_block(data.len())?;
+    if bl_padded == 0
+        || inst_padded == 0
+        || data_padded == 0
+        || desc.imem_offset.checked_add(bl_padded)? > FALCON_MEM_WINDOW
+        || bl_padded.checked_add(inst_padded)? > FALCON_MEM_WINDOW
+        || data_padded > FALCON_MEM_WINDOW
+    {
+        return None;
+    }
     Some(LsFalconFw {
         id,
         desc,
-        bootloader: desc.bootloader(file)?,
-        inst: net.get(inst_id)?.bytes,
-        data: net.get(data_id)?.bytes,
+        bootloader,
+        inst,
+        data,
         sig,
     })
 }
@@ -1344,6 +1369,20 @@ mod bringup_tests {
         assert_eq!(published, 0);
 
         let mut gpu = FakeGpu::new();
+        let io = regio(&mut gpu);
+        let bad_wr = Gv11bFbCfg {
+            debug_wr_dma: 0xba_d000_0000,
+            ..FB_CFG
+        };
+        let mut published = 0xffu8;
+        assert_eq!(
+            unsafe { nv_rs_gv11b_fb_bringup(&io, &bad_wr, &mut sec, &mut published) },
+            EINVAL
+        );
+        assert_eq!(published, 0);
+        assert!(gpu.wrote(FB_NISO_FLUSH).is_empty());
+
+        let mut gpu = FakeGpu::new();
         let mut io = regio(&mut gpu);
         let bad_cfg = Gv11bFbCfg {
             flush_dma: 0x80,
@@ -1818,6 +1857,55 @@ mod bringup_tests {
         fw.netlist_len = net.len();
         fw.fecs_sig_len = 64;
         assert_eq!(compose(&fw, &mut blob, &mut size, WPR1_END), EINVAL);
+        fw.fecs_sig_len = sig.len();
+
+        // Non-word-aligned netlist instruction regions stay valid; 65,537-byte inst/data
+        // (65,792 padded > 64 KiB window) and out-of-window BL IMEM offsets are rejected.
+        let mut big_blob = vec![0u8; 0x3_0000];
+        let mut unaligned_net = vec![0u8; 160];
+        put(&mut unaligned_net, 4, 4);
+        for (i, (rsize, roff)) in [(16u32, 56u32), (17, 72), (16, 92), (13, 108)]
+            .into_iter()
+            .enumerate()
+        {
+            put_words(&mut unaligned_net, 8 + i * 12, &[i as u32, rsize, roff]);
+        }
+        fw.netlist = unaligned_net.as_ptr();
+        fw.netlist_len = unaligned_net.len();
+        assert_eq!(compose(&fw, &mut big_blob, &mut size, WPR1_END), 0);
+
+        let mut oversized_inst = vec![0u8; 65_664];
+        put(&mut oversized_inst, 4, 4);
+        for (i, (rsize, roff)) in [(16u32, 56u32), (65_537, 72), (16, 65_612), (12, 65_628)]
+            .into_iter()
+            .enumerate()
+        {
+            put_words(&mut oversized_inst, 8 + i * 12, &[i as u32, rsize, roff]);
+        }
+        fw.netlist = oversized_inst.as_ptr();
+        fw.netlist_len = oversized_inst.len();
+        assert_eq!(compose(&fw, &mut big_blob, &mut size, WPR1_END), EINVAL);
+
+        let mut oversized_data = vec![0u8; 65_664];
+        put(&mut oversized_data, 4, 4);
+        for (i, (rsize, roff)) in [(65_537u32, 56u32), (16, 65_596), (16, 65_612), (12, 65_628)]
+            .into_iter()
+            .enumerate()
+        {
+            put_words(&mut oversized_data, 8 + i * 12, &[i as u32, rsize, roff]);
+        }
+        fw.netlist = oversized_data.as_ptr();
+        fw.netlist_len = oversized_data.len();
+        assert_eq!(compose(&fw, &mut big_blob, &mut size, WPR1_END), EINVAL);
+
+        fw.netlist = net.as_ptr();
+        fw.netlist_len = net.len();
+        let mut oob_fecs = [0u8; gv11b_fw::FALCON_CTXSW_DESC_FILE_BYTES];
+        put_words(&mut oob_fecs, 0, &[0, 0x200, 0xff00, 0xff00]);
+        fw.fecs = oob_fecs.as_ptr();
+        assert_eq!(compose(&fw, &mut blob, &mut size, WPR1_END), EINVAL);
+        fw.fecs = fecs.as_ptr();
+
         fw.fecs_sig = ptr::null();
         assert_eq!(compose(&fw, &mut blob, &mut size, WPR1_END), EINVAL);
     }

@@ -78,10 +78,15 @@ impl Gv11bFbSysmem {
     /// Validates the sysmem aperture and alignment/range of every FB/MMU DMA
     /// address before any hardware register is written.
     pub fn validate(&self) -> Result<(), Error> {
-        sys_aperture(self.aperture)?;
+        let aperture = sys_aperture(self.aperture)?;
         check_addr(self.flush_phys, FLUSH_ALIGN)?;
         check_addr(self.debug_wr_phys, PAGE_ALIGN)?;
         check_addr(self.debug_rd_phys, PAGE_ALIGN)?;
+        if crate::gpu::gv11b_acr::is_pri_error(debug_buffer(self.debug_wr_phys, aperture))
+            || crate::gpu::gv11b_acr::is_pri_error(debug_buffer(self.debug_rd_phys, aperture))
+        {
+            return Err(Error::AddressRange);
+        }
         Ok(())
     }
 }
@@ -676,6 +681,42 @@ mod tests {
         assert_eq!(e.fault_type, 5);
         assert!(!e.replayable);
         assert_eq!(e.client, 0x7f);
+    }
+
+    #[test]
+    fn gv11b_sysmem_rejects_pri_fault_alias_debug_buffers() {
+        let base = Gv11bFbSysmem {
+            flush_phys: 0x1_0000_1000,
+            debug_wr_phys: 0x1_0000_2000,
+            debug_rd_phys: 0x1_0000_3000,
+            aperture: Aperture::SystemCoherent,
+            priv_sec_en: true,
+        };
+        assert_eq!(base.validate(), Ok(()));
+        for bad in [0xba_d000_0000u64, 0xba_dfff_f000] {
+            for ap in [Aperture::SystemCoherent, Aperture::SystemNoncoherent] {
+                let wr_bad = Gv11bFbSysmem {
+                    debug_wr_phys: bad,
+                    aperture: ap,
+                    ..base
+                };
+                assert_eq!(wr_bad.validate(), Err(Error::AddressRange));
+                let rd_bad = Gv11bFbSysmem {
+                    debug_rd_phys: bad,
+                    aperture: ap,
+                    ..base
+                };
+                assert_eq!(rd_bad.validate(), Err(Error::AddressRange));
+            }
+        }
+        for ok in [0xba_cfff_f000u64, 0xba_e000_0000] {
+            let valid = Gv11bFbSysmem {
+                debug_wr_phys: ok,
+                debug_rd_phys: ok,
+                ..base
+            };
+            assert_eq!(valid.validate(), Ok(()));
+        }
     }
 
     #[test]

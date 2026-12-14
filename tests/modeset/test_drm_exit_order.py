@@ -110,13 +110,23 @@ class DrmExitOrder(unittest.TestCase):
         self.assertLess(shutdown, put)
         self.assertLess(put, disconnect)
 
-    def test_init_enumerates_before_deferred_plat_register(self):
+    def test_init_completes_fatal_registration_before_callbacks_and_enum(self):
         body = self.init_body
-        enum_pos = body.find("nv_kms.enumerate_gpus(")
-        plat_pos = body.find("if (tegra_gv11b && !plat_seen)")
-        self.assertNotEqual(enum_pos, -1, "nv_kms.enumerate_gpus() not found in nv_rs_drm_init")
-        self.assertNotEqual(plat_pos, -1, "deferred tegra_gv11b registration guard not found in nv_rs_drm_init")
-        self.assertLess(enum_pos, plat_pos, "enumerate_gpus must run before deferred plat registration")
+        cbs_pos = body.find("nv_kms.set_drm_callbacks(&nv_rs_drm_kms_callbacks);")
+        self.assertNotEqual(cbs_pos, -1, "set_drm_callbacks not found in nv_rs_drm_init")
+        plat_pos = body.find("nv_rs_drm_register_gpu(NV_RS_DRM_PLAT_GPU_ID, NULL);")
+        self.assertNotEqual(plat_pos, -1, "fatal tegra_gv11b registration not found in nv_rs_drm_init")
+        self.assertLess(plat_pos, cbs_pos,
+                        "fatal GV11B registration must run before set_drm_callbacks")
+        fallback_pos = body.find("if (count == 0)")
+        self.assertNotEqual(fallback_pos, -1, "fallback registration guard not found in nv_rs_drm_init")
+        self.assertLess(fallback_pos, cbs_pos,
+                        "fatal fallback registration must run before set_drm_callbacks")
+        tail = body[cbs_pos:]
+        self.assertIn("nv_kms.enumerate_gpus(", tail,
+                      "non-fatal GPU enumeration must still run after set_drm_callbacks")
+        self.assertNotIn("goto err_", tail,
+                         "no fatal error jump may occur after publishing DRM callbacks or nodes")
 
     def test_platform_gpu_classified_render_only_by_identity(self):
         body = self.register_body

@@ -3967,7 +3967,6 @@ static int __init nv_rs_drm_init(void)
 {
 	u32 gpu_ids[NV_RS_KMS_MAX_GPUS];
 	u32 count, i;
-	bool plat_seen = false;
 	int ret;
 
 	nv_rs_drm_exiting = false;
@@ -3984,50 +3983,52 @@ static int __init nv_rs_drm_init(void)
 	if (nv_rs_drm_kms_enabled(NULL))
 		nv_rs_drm_driver.driver_features |= DRIVER_MODESET | DRIVER_ATOMIC;
 
+	/*
+	 * Complete any fatal device registration BEFORE calling
+	 * set_drm_callbacks() or registering non-fatal PCI GPUs so that an
+	 * initialization failure never leaves an open DRM file or callback
+	 * surviving module teardown while COMING. nv_rs_drm_register_gpu()
+	 * tears down its own device on error and never fails after
+	 * drm_dev_register().
+	 */
+	if (tegra_gv11b) {
+		ret = nv_rs_drm_register_gpu(NV_RS_DRM_PLAT_GPU_ID, NULL);
+		if (ret)
+			goto err_wq;
+	} else {
+		count = nv_kms.enumerate_gpus(gpu_ids, NV_RS_KMS_MAX_GPUS);
+		/* If nvidia_rs has not bound any GPU yet (e.g. headless/EDU VM), bind a PCI or platform node. */
+		if (count == 0) {
+			struct pci_dev *pdev = nv_rs_drm_find_gpu_pci();
+			u32 fallback_id = 0;
+
+			if (pdev) {
+				fallback_id = (((u32)pci_domain_nr(pdev->bus) & 0xffffU) << 16) |
+					      ((u32)pdev->bus->number << 8) |
+					      (u32)PCI_SLOT(pdev->devfn);
+			}
+			ret = nv_rs_drm_register_gpu(fallback_id, pdev);
+			if (pdev)
+				pci_dev_put(pdev);
+			if (ret)
+				goto err_wq;
+		}
+	}
+
 	nv_kms.set_drm_callbacks(&nv_rs_drm_kms_callbacks);
 
 	count = nv_kms.enumerate_gpus(gpu_ids, NV_RS_KMS_MAX_GPUS);
 	for (i = 0; i < count; i++) {
-		bool is_plat = tegra_gv11b && gpu_ids[i] == NV_RS_DRM_PLAT_GPU_ID;
-
-		if (gpu_ids[i] == NV_RS_DRM_PLAT_GPU_ID)
-			plat_seen = true;
 		ret = nv_rs_drm_register_gpu(gpu_ids[i], NULL);
 		if (ret) {
-			if (is_plat)
-				goto err_teardown;
 			pr_warn("nvidia_rs_drm: failed to register gpu_id=0x%x: %d\n",
 				gpu_ids[i], ret);
 		}
 	}
 
-	if (tegra_gv11b && !plat_seen) {
-		ret = nv_rs_drm_register_gpu(NV_RS_DRM_PLAT_GPU_ID, NULL);
-		if (ret)
-			goto err_teardown;
-	}
-
-	/* If nvidia_rs has not bound any GPU yet (e.g. headless/EDU VM), bind a PCI or platform node. */
-	if (count == 0 && !tegra_gv11b) {
-		struct pci_dev *pdev = nv_rs_drm_find_gpu_pci();
-		u32 fallback_id = 0;
-
-		if (pdev) {
-			fallback_id = (((u32)pci_domain_nr(pdev->bus) & 0xffffU) << 16) |
-				      ((u32)pdev->bus->number << 8) |
-				      (u32)PCI_SLOT(pdev->devfn);
-		}
-		ret = nv_rs_drm_register_gpu(fallback_id, pdev);
-		if (pdev)
-			pci_dev_put(pdev);
-		if (ret)
-			goto err_teardown;
-	}
-
 	return 0;
 
-err_teardown:
-	nv_rs_drm_stop_and_drain_devices();
+err_wq:
 	destroy_workqueue(nv_rs_fence_wq);
 	nv_rs_fence_wq = NULL;
 	return ret;

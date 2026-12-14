@@ -597,7 +597,7 @@ static void test_cold_bringup(struct platform_device *pdev, struct clk *c_gpu,
         dummy_genpd.mock_poweroff_fail = true;
         assert(nv_rs_platform_probe(pdev) == 0);
         assert(dummy_genpd.power_notifiers != NULL && dummy_genpd.attached_devs == 1U &&
-               nv_rs_mock_pd_devs_live == 1);
+               nv_rs_mock_pd_devs_live == 1 && nv_rs_mock_module_refs == 1);
         nv_rs_platform_remove(pdev);
         /* Simulate Linux platform_remove -> dev_pm_domain_detach clearing pdev->dev.pm_domain. */
         pdev->dev.pm_domain = NULL;
@@ -606,7 +606,7 @@ static void test_cold_bringup(struct platform_device *pdev, struct clk *c_gpu,
                nv_rs_mock_pd_devs_live == 1);
         assert(pm_runtime_status_suspended(&pdev->dev));
         assert(!nv_rs_mock_gpu_in_use && !pdev->dev.pm_enabled);
-        assert(nv_rs_mock_recs_live == 5 && nv_rs_mock_module_refs == 5 &&
+        assert(nv_rs_mock_recs_live == 5 && nv_rs_mock_module_refs == 6 &&
                pdev->dev.mock_dev_refs == dev_refs_base + 6);
         assert(pdev->dev.mock_dma[1].live && pdev->dev.mock_dma[2].live &&
                pdev->dev.mock_dma[3].live && pdev->dev.mock_dma[4].live &&
@@ -619,7 +619,7 @@ static void test_cold_bringup(struct platform_device *pdev, struct clk *c_gpu,
         pdev->dev.pm_domain = NULL;
         assert(nv_rs_mock_bringup.fb_calls == 1);
         assert(dummy_genpd.power_notifiers != NULL && nv_rs_mock_pd_devs_live == 1);
-        assert(nv_rs_mock_recs_live == 5 && nv_rs_mock_module_refs == 5 &&
+        assert(nv_rs_mock_recs_live == 5 && nv_rs_mock_module_refs == 6 &&
                pdev->dev.mock_dev_refs == dev_refs_base + 6);
 
         pdev->dev.pm_domain = &dummy_genpd;
@@ -635,7 +635,7 @@ static void test_cold_bringup(struct platform_device *pdev, struct clk *c_gpu,
         nv_rs_platform_remove(pdev);
         pdev->dev.pm_domain = NULL;
         assert(dummy_genpd.power_notifiers != NULL && nv_rs_mock_pd_devs_live == 1);
-        assert(nv_rs_mock_recs_live == 5 && nv_rs_mock_module_refs == 5 &&
+        assert(nv_rs_mock_recs_live == 5 && nv_rs_mock_module_refs == 6 &&
                pdev->dev.mock_dev_refs == dev_refs_base + 6);
 
         /* Post-detach GENPD_NOTIFY_OFF delivered via domain chain with pdev->dev detached
@@ -704,23 +704,25 @@ static void test_cold_bringup(struct platform_device *pdev, struct clk *c_gpu,
                pdev->dev.mock_dev_refs == dev_refs_base);
         assert(pdev->dev.mock_dma_allocs == pdev->dev.mock_dma_frees);
 
-        /* If dev_pm_genpd_remove_notifier fails, keep watch active/allocated (no dangling chain UAF)
-         * until removal succeeds on a subsequent unregister. */
+        /* If dev_pm_genpd_remove_notifier fails, keep watch active/allocated and module pinned
+         * (no dangling chain UAF into unloaded text) until removal succeeds on a subsequent unregister. */
         tegra_gv11b_bringup = 2U;
         bringup_reset_mocks(pdev, true, true);
         dummy_genpd.mock_remove_fail = -EINVAL;
         assert(nv_rs_platform_probe(pdev) == 0);
         nv_rs_platform_remove(pdev);
         assert(dummy_genpd.power_notifiers != NULL && dummy_genpd.attached_devs == 1U &&
-               nv_rs_mock_pd_devs_live == 1 && nv_rs_mock_watches_live >= 1);
+               nv_rs_mock_pd_devs_live == 1 && nv_rs_mock_watches_live >= 1 &&
+               nv_rs_mock_module_refs == 1);
         nv_rs_platform_driver_unregister();
         assert(dummy_genpd.power_notifiers != NULL && dummy_genpd.attached_devs == 1U &&
-               nv_rs_mock_pd_devs_live == 1 && nv_rs_mock_watches_live >= 1);
+               nv_rs_mock_pd_devs_live == 1 && nv_rs_mock_watches_live >= 1 &&
+               nv_rs_mock_module_refs == 1);
         dummy_genpd.mock_remove_fail = 0;
         nv_rs_platform_driver_unregister();
         assert(dummy_genpd.power_notifiers == NULL && dummy_genpd.attached_devs == 0U &&
                nv_rs_mock_pd_devs_live == 0 && nv_rs_mock_watches_live == 0 &&
-               pdev->dev.mock_dev_refs == dev_refs_base);
+               nv_rs_mock_module_refs == 0 && pdev->dev.mock_dev_refs == dev_refs_base);
         assert(nv_rs_platform_driver_register() == 0);
 
         /* Direct-reset overlap gate: retained DMA blocks bringup >= 3 while reset fails,

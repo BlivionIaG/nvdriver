@@ -438,8 +438,8 @@ pub enum PmAction {
     /// request, the executor retains ownership of that reset episode and MUST
     /// either retry the reset under the same `reset_id` or tear down the
     /// partition while keeping the work-submission barrier closed and DMA
-    /// buffers pinned until `PlatformResetDone(reset_id)` or teardown
-    /// completes.
+    /// buffers pinned until `PlatformResetDone(reset_id)` or partition power
+    /// removal completes.
     HoldPinned(u64),
     /// Freshly minted reset episode for a deterministic fatal fault raised
     /// alongside unconfirmed DMA quiescence: report `fault`, keep DMA buffers
@@ -453,7 +453,7 @@ pub enum PmAction {
     /// confirmed. If the platform rejects the reset request, the executor
     /// retains ownership and MUST either retry under the same `reset_id` or
     /// tear down the partition while keeping the barrier closed and DMA pinned
-    /// until `PlatformResetDone(reset_id)` or teardown completes.
+    /// until `PlatformResetDone(reset_id)` or partition power removal completes.
     AbortPinned { fault: Fault, reset_id: u64 },
     /// Freshly minted reset episode after retry budget exhaustion: report the
     /// fault and request a platform reset; report it with
@@ -475,8 +475,8 @@ pub enum PmAction {
     /// If the platform rejects the reset request, the executor retains
     /// ownership of that reset episode and MUST either retry under the same
     /// `reset_id` or tear down the partition while keeping the barrier closed
-    /// and DMA pinned until `PlatformResetDone(reset_id)` or teardown
-    /// completes.
+    /// and DMA pinned until `PlatformResetDone(reset_id)` or partition power
+    /// removal completes.
     ResetRequired { fault: Fault, reset_id: u64 },
     /// Escalates an already-outstanding platform reset episode (`reset_id` was
     /// previously issued by `ResetRequired` or `HoldPinned`): do NOT request a

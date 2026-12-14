@@ -9174,8 +9174,20 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 		return -EINVAL;
 	}
 	/* Reject physical-display NOTIFY_VBLANK when the head has no registered HW IRQ
-	 * callback so the caller never blocks forever waiting on an unregistered IRQ. */
+	 * callback so the caller never blocks forever waiting on an unregistered IRQ.
+	 * Serialize retired check + role transition + waiter linking under
+	 * nv_rs_kms_lock so GPU retirement cannot strand an unreachable waiter. */
+	mutex_lock(&nv_rs_kms_lock);
+	if (kms_dev->retired) {
+		mutex_unlock(&nv_rs_kms_lock);
+		mutex_unlock(&f->lock);
+		kfree(waiter);
+		kms_close_device(kms_dev);
+		fput(filp);
+		return -ENODEV;
+	}
 	if (kms_dev->has_physical_connectors && kms_dev->heads[req[2]].vblank_irq_slot < 0) {
+		mutex_unlock(&nv_rs_kms_lock);
 		mutex_unlock(&f->lock);
 		kfree(waiter);
 		kms_close_device(kms_dev);
@@ -9186,13 +9198,13 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 			      NV_RS_FD_ROLE_FRESH,
 			      NV_RS_FD_ROLE_UNICAST_EVENT);
 	if (role != NV_RS_FD_ROLE_FRESH && role != NV_RS_FD_ROLE_UNICAST_EVENT) {
+		mutex_unlock(&nv_rs_kms_lock);
 		mutex_unlock(&f->lock);
 		kfree(waiter);
 		kms_close_device(kms_dev);
 		fput(filp);
 		return -EINVAL;
 	}
-	mutex_lock(&nv_rs_kms_lock);
 	{
 		struct nv_rs_kms_head_state *hs = &kms_dev->heads[req[2]];
 		unsigned long flags;

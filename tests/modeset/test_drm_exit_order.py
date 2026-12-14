@@ -58,9 +58,11 @@ class DrmExitOrder(unittest.TestCase):
         cls.init_body = strip_c_comments(function_body(src, "nv_rs_drm_init") or "")
         cls.register_body = strip_c_comments(extract_c_function(src, "static int nv_rs_drm_register_gpu("))
         cls.drm_open_body = strip_c_comments(extract_c_function(src, "static int nv_rs_drm_open("))
+        cls.export_dmabuf_body = strip_c_comments(extract_c_function(src, "static int nv_rs_ioctl_gem_export_dmabuf_memory("))
         ms_src = MODESET_SRC.read_text(encoding="utf-8")
         cls.ms_remove_body = strip_c_comments(extract_c_function(ms_src, "static void nv_rs_ms_cb_remove("))
         cls.ms_commit_body = strip_c_comments(extract_c_function(ms_src, "static int kms_commit_head("))
+        cls.ms_notify_vblank_body = strip_c_comments(extract_c_function(ms_src, "static long nv_rs_modeset_notify_vblank("))
 
     def test_exit_and_stop_helper_found(self):
         self.assertTrue(self.exit_body)
@@ -141,6 +143,24 @@ class DrmExitOrder(unittest.TestCase):
         self.assertIn("nv_dev->render_only", body)
         self.assertIn("nv_kms.check_fd_memory(nv_dev->kms_dev)", body)
         self.assertIn("nv_kms.get_gpu_caps(nv_dev->kms_dev, &caps)", body)
+
+    def test_export_dmabuf_rejects_synthetic_parent_and_notify_vblank_checks_retired(self):
+        exp = self.export_dmabuf_body
+        plat_pos = exp.find("if (nv_dev->plat_dev)")
+        call_pos = exp.find("nv_kms.export_dmabuf_sgt_fd(")
+        self.assertNotEqual(plat_pos, -1)
+        self.assertNotEqual(call_pos, -1)
+        self.assertLess(plat_pos, call_pos)
+
+        vb = self.ms_notify_vblank_body
+        lock_pos = vb.find("mutex_lock(&nv_rs_kms_lock);")
+        ret_pos = vb.find("if (kms_dev->retired)")
+        role_pos = vb.find("atomic_cmpxchg(&ev_f->fd_role")
+        link_pos = vb.find("list_add_tail(&waiter->link")
+        self.assertNotEqual(lock_pos, -1)
+        self.assertLess(lock_pos, ret_pos)
+        self.assertLess(ret_pos, role_pos)
+        self.assertLess(role_pos, link_pos)
 
 
 class DrmRmInstanceSelection(unittest.TestCase):

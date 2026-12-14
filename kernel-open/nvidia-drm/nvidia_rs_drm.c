@@ -1832,6 +1832,13 @@ static int nv_rs_ioctl_gem_export_dmabuf_memory(struct drm_device *dev,
 		ret = -EOPNOTSUPP;
 		goto out;
 	}
+	/* PRIME imports on a synthetic platform parent carry DMA addresses mapped
+	 * for that dummy device rather than the real GPU DMA device; refuse to
+	 * forward them to RM. */
+	if (nv_dev->plat_dev) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
 	if (nv_kms.check_fd_memory) {
 		ret = nv_kms.check_fd_memory(nv_dev->kms_dev);
 		if (ret)

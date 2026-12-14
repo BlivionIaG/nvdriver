@@ -28,7 +28,7 @@ static inline void nv_rs_mock_run_pending_works(void)
         for (i = 0; i < NV_RS_MOCK_WORK_SLOTS; i++) {
             struct work_struct *w = nv_rs_mock_pending_works[i];
 
-            if (w) {
+            if (w && w->delay == 0UL) {
                 nv_rs_mock_pending_works[i] = NULL;
                 w->pending = false;
                 if (w->func)
@@ -37,6 +37,38 @@ static inline void nv_rs_mock_run_pending_works(void)
             }
         }
     } while (ran);
+}
+
+static inline void nv_rs_mock_run_delayed_works(void)
+{
+    struct work_struct *batch[NV_RS_MOCK_WORK_SLOTS];
+    unsigned int i;
+
+    for (i = 0; i < NV_RS_MOCK_WORK_SLOTS; i++) {
+        struct work_struct *w = nv_rs_mock_pending_works[i];
+
+        batch[i] = NULL;
+        if (w && w->delay > 0UL) {
+            nv_rs_mock_pending_works[i] = NULL;
+            w->pending = false;
+            w->delay = 0UL;
+            batch[i] = w;
+        }
+    }
+    for (i = 0; i < NV_RS_MOCK_WORK_SLOTS; i++) {
+        if (batch[i] && batch[i]->func)
+            batch[i]->func(batch[i]);
+    }
+}
+
+static struct generic_pm_domain *nv_rs_mock_hook_genpd;
+static void nv_rs_mock_fire_off_before_resume(struct device *dev)
+{
+    (void)dev;
+    if (nv_rs_mock_hook_genpd) {
+        nv_rs_mock_genpd_notify_all(nv_rs_mock_hook_genpd, GENPD_NOTIFY_OFF);
+        nv_rs_mock_hook_genpd = NULL;
+    }
 }
 
 static inline void nv_rs_mock_fire_genpd_off(struct generic_pm_domain *genpd)
@@ -795,6 +827,92 @@ static void test_cold_bringup(struct platform_device *pdev, struct clk *c_gpu,
         assert(nv_rs_mock_deferred_release_dev == NULL && nv_rs_mock_pd_devs_live == 0);
         assert(nv_rs_mock_module_refs == 0 && pdev->dev.mock_dev_refs == dev_refs_base);
         nv_rs_mock_defer_pd_dev_release = false;
+
+        /* Deferred -EAGAIN detach after notifier removal retries via reclaim_work without rebind. */
+        tegra_gv11b_bringup = 5U;
+        bringup_reset_mocks(pdev, true, true);
+        dummy_genpd.mock_poweroff_fail = true;
+        assert(nv_rs_platform_probe(pdev) == 0);
+        nv_rs_platform_remove(pdev);
+        pdev->dev.pm_domain = NULL;
+        dummy_genpd.mock_poweroff_fail = false;
+        dummy_genpd.mock_dev_remove_fail = -EAGAIN;
+        nv_rs_mock_fire_genpd_off(&dummy_genpd);
+        assert(nv_rs_mock_recs_live == 0 && dummy_genpd.power_notifiers == NULL);
+        assert(dummy_genpd.attached_devs == 1U && nv_rs_mock_pd_devs_live == 1 &&
+               nv_rs_mock_module_refs == 1 && nv_rs_mock_watches_live >= 1);
+        nv_rs_mock_run_delayed_works();
+        assert(dummy_genpd.attached_devs == 1U && nv_rs_mock_pd_devs_live == 1 &&
+               nv_rs_mock_module_refs == 1);
+        dummy_genpd.mock_dev_remove_fail = 0;
+        nv_rs_mock_run_delayed_works();
+        assert(dummy_genpd.power_notifiers == NULL && dummy_genpd.attached_devs == 0U &&
+               nv_rs_mock_pd_devs_live == 0 && nv_rs_mock_module_refs == 0 &&
+               pdev->dev.mock_dev_refs == dev_refs_base);
+
+        /* Bringup >= 3 BAR2 unbind timeout + failed genpd power-off does NOT free BAR2 from
+         * runtime suspend alone; blocks rebind until GENPD_NOTIFY_OFF confirms DMA stop. */
+        pdev->dev.pm_domain = &dummy_genpd;
+        tegra_gv11b_bringup = 3U;
+        bringup_reset_mocks(pdev, true, true);
+        dummy_genpd.mock_poweroff_fail = true;
+        assert(nv_rs_platform_probe(pdev) == 0);
+        bar0[NV_RS_PBUS_BIND_STATUS_OFF / 4] = NV_RS_PBUS_BIND_STATUS_BAR2_MASK;
+        nv_rs_platform_remove(pdev);
+        bar0[NV_RS_PBUS_BIND_STATUS_OFF / 4] = 0U;
+        pdev->dev.pm_domain = NULL;
+        assert(pm_runtime_status_suspended(&pdev->dev));
+        assert(nv_rs_mock_recs_live == 4 && nv_rs_mock_module_refs == 5 &&
+               pdev->dev.mock_dev_refs == dev_refs_base + 5);
+        assert(pdev->dev.mock_dma[0].live);
+        pdev->dev.pm_domain = &dummy_genpd;
+        assert(nv_rs_platform_probe(pdev) == -EBUSY);
+        pdev->dev.pm_domain = NULL;
+        assert(nv_rs_mock_recs_live == 4 && pdev->dev.mock_dma[0].live);
+        dummy_genpd.mock_poweroff_fail = false;
+        nv_rs_mock_fire_genpd_off(&dummy_genpd);
+        assert(nv_rs_mock_recs_live == 0 && nv_rs_mock_pd_devs_live == 0 &&
+               nv_rs_mock_module_refs == 0 && pdev->dev.mock_dev_refs == dev_refs_base);
+        assert(!pdev->dev.mock_dma[0].live &&
+               pdev->dev.mock_dma_allocs == pdev->dev.mock_dma_frees);
+
+        /* Confirmed OFF delivered between genpd_watch_attach and pm_runtime_resume_and_get:
+         * 1) On resume success, post-resume reclaim allows level-5 probe to succeed cleanly. */
+        pdev->dev.pm_domain = &dummy_genpd;
+        tegra_gv11b_bringup = 5U;
+        bringup_reset_mocks(pdev, true, true);
+        dummy_genpd.mock_poweroff_fail = true;
+        assert(nv_rs_platform_probe(pdev) == 0);
+        nv_rs_platform_remove(pdev);
+        assert(nv_rs_mock_recs_live == 5);
+        nv_rs_mock_hook_genpd = &dummy_genpd;
+        nv_rs_mock_before_resume_hook = nv_rs_mock_fire_off_before_resume;
+        assert(nv_rs_platform_probe(pdev) == 0);
+        nv_rs_mock_before_resume_hook = NULL;
+        nv_rs_mock_hook_genpd = NULL;
+        dummy_genpd.mock_poweroff_fail = false;
+        nv_rs_platform_remove(pdev);
+        assert(nv_rs_mock_recs_live == 0 && nv_rs_mock_pd_devs_live == 0 &&
+               nv_rs_mock_module_refs == 0 && pdev->dev.mock_dev_refs == dev_refs_base);
+
+        /* 2) On early probe failure before post-resume reclaim, rollback preserves off_seq
+         *    and schedules reclaim_work to release prior retained DMA cleanly. */
+        bringup_reset_mocks(pdev, true, true);
+        dummy_genpd.mock_poweroff_fail = true;
+        assert(nv_rs_platform_probe(pdev) == 0);
+        nv_rs_platform_remove(pdev);
+        assert(nv_rs_mock_recs_live == 5);
+        nv_rs_mock_hook_genpd = &dummy_genpd;
+        nv_rs_mock_before_resume_hook = nv_rs_mock_fire_off_before_resume;
+        pdev->dev.mock_resume_fail = -EIO;
+        assert(nv_rs_platform_probe(pdev) == -EIO);
+        pdev->dev.mock_resume_fail = 0;
+        nv_rs_mock_before_resume_hook = NULL;
+        nv_rs_mock_hook_genpd = NULL;
+        nv_rs_mock_run_pending_works();
+        dummy_genpd.mock_poweroff_fail = false;
+        assert(nv_rs_mock_recs_live == 0 && nv_rs_mock_pd_devs_live == 0 &&
+               nv_rs_mock_module_refs == 0 && pdev->dev.mock_dev_refs == dev_refs_base);
 
         /* Direct-reset overlap gate: retained DMA blocks bringup >= 3 while reset fails,
          * and fresh bringup=5 reclaims & succeeds once reset assertion works. */

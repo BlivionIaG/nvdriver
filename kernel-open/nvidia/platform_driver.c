@@ -112,40 +112,51 @@ typedef void (*work_func_t)(struct work_struct *work);
 struct work_struct {
     work_func_t func;
     bool pending;
+    unsigned long delay;
 };
-#define INIT_WORK(w, f) \
-    do { (w)->func = (f); (w)->pending = false; } while (0)
+struct delayed_work {
+    struct work_struct work;
+};
+#define INIT_DELAYED_WORK(dw, f) \
+    do { (dw)->work.func = (f); (dw)->work.pending = false; (dw)->work.delay = 0UL; } while (0)
+static inline struct delayed_work *to_delayed_work(struct work_struct *w)
+{
+    return (struct delayed_work *)((char *)w - offsetof(struct delayed_work, work));
+}
+static inline unsigned long msecs_to_jiffies(unsigned int m) { return (unsigned long)m; }
 #define NV_RS_MOCK_WORK_SLOTS 8U
 static struct work_struct *nv_rs_mock_pending_works[NV_RS_MOCK_WORK_SLOTS];
-static inline bool schedule_work(struct work_struct *w)
+static inline bool schedule_delayed_work(struct delayed_work *dw, unsigned long delay)
 {
     unsigned int i;
 
-    if (!w || w->pending)
+    if (!dw || dw->work.pending)
         return false;
+    dw->work.delay = delay;
     for (i = 0; i < NV_RS_MOCK_WORK_SLOTS; i++) {
         if (!nv_rs_mock_pending_works[i]) {
-            w->pending = true;
-            nv_rs_mock_pending_works[i] = w;
+            dw->work.pending = true;
+            nv_rs_mock_pending_works[i] = &dw->work;
             return true;
         }
     }
     return false;
 }
-static inline bool cancel_work_sync(struct work_struct *w)
+static inline bool cancel_delayed_work_sync(struct delayed_work *dw)
 {
     unsigned int i;
     bool was_pending = false;
 
-    if (!w)
+    if (!dw)
         return false;
     for (i = 0; i < NV_RS_MOCK_WORK_SLOTS; i++) {
-        if (nv_rs_mock_pending_works[i] == w) {
+        if (nv_rs_mock_pending_works[i] == &dw->work) {
             nv_rs_mock_pending_works[i] = NULL;
             was_pending = true;
         }
     }
-    w->pending = false;
+    dw->work.pending = false;
+    dw->work.delay = 0UL;
     return was_pending;
 }
 #define NOTIFY_OK 0x0001
@@ -230,6 +241,7 @@ struct device {
     int pm_usage;
     bool mock_pm_stay_active;
     bool mock_genpd_poweroff_fail;
+    int mock_resume_fail;
     int mock_genpd_add_fail;
     struct notifier_block *mock_genpd_nb;
     void (*release)(struct device *dev);
@@ -817,8 +829,13 @@ static inline void nv_rs_mock_genpd_notify_all(struct generic_pm_domain *genpd, 
             nb->notifier_call(nb, action, NULL);
     }
 }
+static void (*nv_rs_mock_before_resume_hook)(struct device *dev);
 static inline int pm_runtime_resume_and_get(struct device *dev)
 {
+    if (nv_rs_mock_before_resume_hook)
+        nv_rs_mock_before_resume_hook(dev);
+    if (dev->mock_resume_fail < 0)
+        return dev->mock_resume_fail;
     if (dev->pm_usage == 0 && dev->pm_domain) {
         struct generic_pm_domain *genpd = pd_to_genpd(dev->pm_domain);
 
@@ -1101,6 +1118,7 @@ static int nv_rs_gv11b_dvfs_hwmon_sample(u32 gpc_khz, u32 power_cap_mw,
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/kref.h>
 #include <linux/mm.h>
@@ -1204,7 +1222,7 @@ struct nv_rs_genpd_watch {
     struct device *dev;           /* get_device() ref held ONLY while active */
     struct device *pd_dev;        /* virtual device attached to genpd while active */
     struct notifier_block nb;
-    struct work_struct reclaim_work;
+    struct delayed_work reclaim_work;
     atomic_t bound;               /* 1 while owned by a probed nv_rs_platform_gpu */
     atomic_t domain_off;          /* 1 while latest genpd notice is OFF; cleared on PRE_ON/ON */
     atomic64_t off_seq;           /* monotonic count of GENPD_NOTIFY_OFF deliveries */
@@ -1212,6 +1230,7 @@ struct nv_rs_genpd_watch {
     bool nb_registered;           /* true while nb is linked on genpd power_notifiers */
     bool pd_attached;             /* true while pd_dev is attached to genpd & registered */
     bool module_ref;              /* true while holding THIS_MODULE ref for nb or pd_dev */
+    bool exiting;                 /* true while module exit is draining watches */
 };
 
 struct nv_rs_platform_gpu {
@@ -1245,6 +1264,8 @@ struct nv_rs_platform_gpu {
     bool irq_hw_owned;
     bool irq_stopping;
     bool dma_coherent;
+    bool bringup_strict_stop;
+    bool retained_reset_in_quiesce;
     /* Sysmem pages referenced by FB/MMU registers once programmed. */
     void *fb_flush_cpu;
     dma_addr_t fb_flush_dma;
@@ -1509,6 +1530,8 @@ static void nv_rs_platform_retain_dma(struct nv_rs_platform_gpu *g,
      * fails once module exit has begun; nv_rs_platform_driver_unregister() then makes the final call.
      */
     e->module_ref = try_module_get(THIS_MODULE);
+    if (require_reset)
+        g->retained_reset_in_quiesce = true;
     mutex_lock(&nv_rs_retained_lock);
     e->next = nv_rs_retained_head;
     nv_rs_retained_head = e;
@@ -1521,8 +1544,10 @@ static void nv_rs_platform_retain_dma(struct nv_rs_platform_gpu *g,
 /* Moves g's BAR2 instance block into the retained list; g->inst_rec is always allocated with it. */
 static void nv_rs_platform_retain_inst(struct nv_rs_platform_gpu *g)
 {
+    bool require_reset = g->bringup_strict_stop || g->fb_dma_published || g->acr_dma_published;
+
     nv_rs_platform_retain_dma(g, &g->inst_rec, &g->inst_cpu, &g->inst_dma,
-                              NV_RS_GV11B_INST_BLOCK_BYTES, false);
+                              NV_RS_GV11B_INST_BLOCK_BYTES, require_reset);
     g->bar2_block_reg = 0;
     g->bar2_bound = false;
 }
@@ -1629,7 +1654,7 @@ static int nv_rs_platform_genpd_notify(struct notifier_block *nb, unsigned long 
         atomic64_inc(&w->off_seq);
         smp_mb();
         if (atomic_read(&w->bound) == 0)
-            schedule_work(&w->reclaim_work);
+            schedule_delayed_work(&w->reclaim_work, 0);
     } else if (action == GENPD_NOTIFY_ON || action == GENPD_NOTIFY_PRE_ON) {
         atomic_set(&w->domain_off, 0);
     }
@@ -1638,30 +1663,61 @@ static int nv_rs_platform_genpd_notify(struct notifier_block *nb, unsigned long 
 
 static void nv_rs_platform_genpd_reclaim_work(struct work_struct *work)
 {
-    struct nv_rs_genpd_watch *w = container_of(work, struct nv_rs_genpd_watch, reclaim_work);
+    struct nv_rs_genpd_watch *w =
+        container_of(to_delayed_work(work), struct nv_rs_genpd_watch, reclaim_work);
     struct device *drop_dev = NULL;
     bool drop_mod = false;
     s64 seq;
 
     mutex_lock(&nv_rs_genpd_watch_lock);
-    seq = atomic64_read(&w->off_seq);
-    if (!w->nb_registered || atomic_read(&w->bound) != 0 || seq == w->retained_off_seq) {
+    if (atomic_read(&w->bound) != 0 || (!w->nb_registered && !w->pd_attached)) {
         mutex_unlock(&nv_rs_genpd_watch_lock);
         return;
     }
-    nv_rs_platform_reclaim_retained_for(w->dev, true);
-    w->retained_off_seq = seq;
+    if (w->nb_registered) {
+        seq = atomic64_read(&w->off_seq);
+        if (seq != w->retained_off_seq) {
+            nv_rs_platform_reclaim_retained_for(w->dev, true);
+            w->retained_off_seq = seq;
+        } else if (nv_rs_platform_has_retained_reset(w->dev)) {
+            mutex_unlock(&nv_rs_genpd_watch_lock);
+            return;
+        }
+    }
     if (nv_rs_platform_genpd_watch_teardown_locked(w)) {
         drop_dev = w->dev;
         w->dev = NULL;
         drop_mod = w->module_ref;
         w->module_ref = false;
+    } else if (!w->exiting) {
+        /* pm_genpd_remove_device() can fail transiently (e.g. -EAGAIN during system sleep
+         * prepare) after notifier removal: keep retrying detach without requiring rebind. */
+        schedule_delayed_work(&w->reclaim_work, msecs_to_jiffies(250));
     }
     mutex_unlock(&nv_rs_genpd_watch_lock);
     if (drop_dev)
         put_device(drop_dev);
     if (drop_mod)
         module_put(THIS_MODULE);
+}
+
+static void nv_rs_platform_genpd_reclaim_if_off(struct nv_rs_platform_gpu *g)
+{
+    struct nv_rs_genpd_watch *w;
+    s64 seq;
+
+    if (!g || !g->pdev || !g->genpd_watch)
+        return;
+    w = g->genpd_watch;
+    mutex_lock(&nv_rs_genpd_watch_lock);
+    if (w->nb_registered) {
+        seq = atomic64_read(&w->off_seq);
+        if (seq != w->retained_off_seq) {
+            nv_rs_platform_reclaim_retained_for(&g->pdev->dev, true);
+            w->retained_off_seq = seq;
+        }
+    }
+    mutex_unlock(&nv_rs_genpd_watch_lock);
 }
 
 static int nv_rs_platform_genpd_watch_attach(struct nv_rs_platform_gpu *g)
@@ -1687,14 +1743,15 @@ static int nv_rs_platform_genpd_watch_attach(struct nv_rs_platform_gpu *g)
         }
         w->dev_key = dev;
         w->nb.notifier_call = nv_rs_platform_genpd_notify;
-        INIT_WORK(&w->reclaim_work, nv_rs_platform_genpd_reclaim_work);
+        INIT_DELAYED_WORK(&w->reclaim_work, nv_rs_platform_genpd_reclaim_work);
         w->next = nv_rs_genpd_watches;
         nv_rs_genpd_watches = w;
     }
+    w->exiting = false;
     atomic_set(&w->bound, 1);
     mutex_unlock(&nv_rs_genpd_watch_lock);
 
-    cancel_work_sync(&w->reclaim_work);
+    cancel_delayed_work_sync(&w->reclaim_work);
 
     mutex_lock(&nv_rs_genpd_watch_lock);
     if (w->nb_registered) {
@@ -1713,8 +1770,12 @@ static int nv_rs_platform_genpd_watch_attach(struct nv_rs_platform_gpu *g)
                 w->dev = NULL;
                 drop_mod = w->module_ref;
                 w->module_ref = false;
+                atomic_set(&w->bound, 0);
+            } else {
+                atomic_set(&w->bound, 0);
+                if (!w->exiting)
+                    schedule_delayed_work(&w->reclaim_work, msecs_to_jiffies(250));
             }
-            atomic_set(&w->bound, 0);
             mutex_unlock(&nv_rs_genpd_watch_lock);
             if (drop_dev)
                 put_device(drop_dev);
@@ -1781,8 +1842,12 @@ static int nv_rs_platform_genpd_watch_attach(struct nv_rs_platform_gpu *g)
                 w->dev = NULL;
                 drop_mod = w->module_ref;
                 w->module_ref = false;
+                atomic_set(&w->bound, 0);
+            } else {
+                atomic_set(&w->bound, 0);
+                if (!w->exiting)
+                    schedule_delayed_work(&w->reclaim_work, msecs_to_jiffies(250));
             }
-            atomic_set(&w->bound, 0);
             mutex_unlock(&nv_rs_genpd_watch_lock);
             if (drop_dev)
                 put_device(drop_dev);
@@ -1798,6 +1863,10 @@ static int nv_rs_platform_genpd_watch_attach(struct nv_rs_platform_gpu *g)
     return 0;
 }
 #else
+static void nv_rs_platform_genpd_reclaim_if_off(struct nv_rs_platform_gpu *g)
+{
+    (void)g;
+}
 static int nv_rs_platform_genpd_watch_attach(struct nv_rs_platform_gpu *g)
 {
     (void)g;
@@ -1817,6 +1886,7 @@ static void nv_rs_platform_quiesce(struct nv_rs_platform_gpu *g)
     if (!g || !g->pdev)
         return;
     dev = &g->pdev->dev;
+    g->retained_reset_in_quiesce = false;
 
     nv_rs_platform_irq_unregister(g);
     nv_rs_platform_unbind_bar2(g);
@@ -1848,13 +1918,14 @@ static void nv_rs_platform_quiesce(struct nv_rs_platform_gpu *g)
                    atomic64_read(&g->genpd_watch->off_seq) != off_seq_before;
     stop_confirmed = reset_asserted_ok || genpd_off_ok;
     /*
-     * Legacy BAR2 instance blocks from earlier unbinds are reclaimed on confirmed stop or runtime
-     * suspend; bring-up DMA buffers (require_reset == true) require confirmed reset or genpd off.
+     * Legacy (bringup <= 2, unpublished DMA) BAR2 instance blocks may be reclaimed on runtime
+     * suspend; bringup >= 3 or published FB/ACR paths must wait for confirmed reset or genpd OFF.
      */
-    if (stop_confirmed || pm_suspended) {
+    if (stop_confirmed || (pm_suspended && !g->bringup_strict_stop &&
+                           !g->fb_dma_published && !g->acr_dma_published))
         g->bar2_hw_written = false;
+    if (stop_confirmed || pm_suspended)
         nv_rs_platform_reclaim_retained_for(dev, stop_confirmed);
-    }
     if (g->pm_active) {
         pm_runtime_disable(dev);
         g->pm_active = false;
@@ -1869,19 +1940,24 @@ static void nv_rs_platform_quiesce(struct nv_rs_platform_gpu *g)
 
         mutex_lock(&nv_rs_genpd_watch_lock);
         if (nv_rs_platform_has_retained_reset(dev)) {
-            w->retained_off_seq = off_seq_before;
+            if (g->retained_reset_in_quiesce)
+                w->retained_off_seq = off_seq_before;
             atomic_set(&w->bound, 0);
             smp_mb();
-            if (atomic64_read(&w->off_seq) != w->retained_off_seq)
-                schedule_work(&w->reclaim_work);
+            if (atomic64_read(&w->off_seq) != w->retained_off_seq && !w->exiting)
+                schedule_delayed_work(&w->reclaim_work, 0);
         } else {
             if (nv_rs_platform_genpd_watch_teardown_locked(w)) {
                 drop_dev = w->dev;
                 w->dev = NULL;
                 drop_mod = w->module_ref;
                 w->module_ref = false;
+                atomic_set(&w->bound, 0);
+            } else {
+                atomic_set(&w->bound, 0);
+                if (!w->exiting)
+                    schedule_delayed_work(&w->reclaim_work, msecs_to_jiffies(250));
             }
-            atomic_set(&w->bound, 0);
         }
         mutex_unlock(&nv_rs_genpd_watch_lock);
         if (drop_dev)
@@ -2738,6 +2814,7 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
 
     kref_init(&g->refcount);
     g->pdev = pdev;
+    g->bringup_strict_stop = (tegra_gv11b_bringup >= 3U);
     mutex_init(&g->access);
     spin_lock_init(&g->irq_lock);
     g->bar0_phys = res0->start;
@@ -2825,6 +2902,7 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
         goto fail_power;
     }
     g->pm_active = true;
+    nv_rs_platform_genpd_reclaim_if_off(g);
     if (tegra_gv11b_bringup >= 3U && !nv_rs_platform_has_stop_provider(g)) {
         dev_err(dev,
                 "nvidia_rs: GV11B has no GPU stop confirmation provider; refusing bringup=%u\n",
@@ -3066,6 +3144,7 @@ void nv_rs_platform_driver_unregister(void)
 
         nv_rs_genpd_watches = w->next;
         w->next = NULL;
+        w->exiting = true;
         detached = nv_rs_platform_genpd_watch_teardown_locked(w);
         if (detached) {
             drop_dev = w->dev;
@@ -3076,7 +3155,7 @@ void nv_rs_platform_driver_unregister(void)
         mutex_unlock(&nv_rs_genpd_watch_lock);
         if (drop_dev)
             put_device(drop_dev);
-        cancel_work_sync(&w->reclaim_work);
+        cancel_delayed_work_sync(&w->reclaim_work);
         if (drop_mod)
             module_put(THIS_MODULE);
         if (detached) {

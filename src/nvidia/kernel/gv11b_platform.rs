@@ -554,8 +554,16 @@ pub unsafe extern "C" fn nv_rs_gv11b_compose_ls_blob(
     let [Some(gpccs), Some(fecs)] = falcons else {
         return EINVAL;
     };
-    let Some(dst) = (unsafe { byte_slice_mut(out_blob, out_cap) }) else {
-        return EINVAL;
+    let dst = if out_cap == 0 {
+        if out_blob.is_null() {
+            return EINVAL;
+        }
+        &mut []
+    } else {
+        let Some(dst) = (unsafe { byte_slice_mut(out_blob, out_cap) }) else {
+            return EINVAL;
+        };
+        dst
     };
     let wpr = Wpr1 {
         start: wpr_start,
@@ -1786,6 +1794,24 @@ mod bringup_tests {
 
         let mut small = vec![0u8; 0x100];
         assert_eq!(compose(&fw, &mut small, &mut size, WPR1_END), ENOSPC);
+        assert_eq!(
+            unsafe {
+                nv_rs_gv11b_compose_ls_blob(&fw, WPR1_START, WPR1_END, blob.as_mut_ptr(), 0, &mut size)
+            },
+            ENOSPC
+        );
+        assert_eq!(
+            unsafe {
+                nv_rs_gv11b_compose_ls_blob(&fw, WPR1_START, WPR1_END, ptr::null_mut(), 0, &mut size)
+            },
+            EINVAL
+        );
+        assert_eq!(
+            unsafe {
+                nv_rs_gv11b_compose_ls_blob(&fw, WPR1_START, WPR1_START, blob.as_mut_ptr(), 0, &mut size)
+            },
+            EINVAL
+        );
         assert_eq!(compose(&fw, &mut blob, &mut size, WPR1_START), EINVAL);
         fw.netlist_len = 8;
         assert_eq!(compose(&fw, &mut blob, &mut size, WPR1_END), EINVAL);

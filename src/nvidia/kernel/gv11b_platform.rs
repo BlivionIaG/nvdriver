@@ -1082,7 +1082,7 @@ mod bringup_tests {
                 PMU_ENGINE if self.pmu_started && self.engine_readback_override.is_some() => {
                     self.engine_readback_override.unwrap()
                 }
-                PMU_ENGINE if self.drop_engine_reset => stored & !1,
+                PMU_ENGINE if self.pmu_started && self.drop_engine_reset => stored & !1,
                 gr_golden::PMC_ENABLE if self.pmc_enable_sticky_zero => {
                     stored & !gr_golden::PMC_ENABLE_GR
                 }

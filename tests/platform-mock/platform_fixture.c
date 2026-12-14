@@ -18,6 +18,34 @@ static inline int nv_rs_mock_fire_irq(unsigned int idx)
     return rc;
 }
 
+static inline void nv_rs_mock_run_pending_works(void)
+{
+    unsigned int i;
+    bool ran;
+
+    do {
+        ran = false;
+        for (i = 0; i < NV_RS_MOCK_WORK_SLOTS; i++) {
+            struct work_struct *w = nv_rs_mock_pending_works[i];
+
+            if (w) {
+                nv_rs_mock_pending_works[i] = NULL;
+                w->pending = false;
+                if (w->func)
+                    w->func(w);
+                ran = true;
+            }
+        }
+    } while (ran);
+}
+
+static inline void nv_rs_mock_fire_genpd_off(struct device *dev)
+{
+    if (dev && dev->mock_genpd_nb && dev->mock_genpd_nb->notifier_call)
+        dev->mock_genpd_nb->notifier_call(dev->mock_genpd_nb, GENPD_NOTIFY_OFF, dev);
+    nv_rs_mock_run_pending_works();
+}
+
 /* Host shims for testing rmapi_plat_io.h directly alongside platform_driver.c. */
 typedef int64_t loff_t;
 typedef unsigned int vm_fault_t;
@@ -385,31 +413,20 @@ static void test_cold_bringup(struct platform_device *pdev, struct clk *c_gpu,
     assert(nv_rs_mock_bringup.acr_copy_ok);
     bringup_assert_rolled_back(pdev, c_gpu, rst, 0);
 
-    /* PMU reset unconfirmed: the blob and PMU instance block stay pinned, the rest is freed. */
+    /* ACR -EBUSY with confirmed reset: frees both ACR buffers cleanly (nothing pinned). */
     {
         int dev_refs_base = pdev->dev.mock_dev_refs;
 
         bringup_reset_mocks(pdev, true, true);
         nv_rs_mock_bringup.acr_rc = -EBUSY;
         assert(nv_rs_platform_probe(pdev) == -EBUSY);
-        bringup_assert_rolled_back(pdev, c_gpu, rst, 2);
-        assert(pdev->dev.mock_dma[4].live && pdev->dev.mock_dma[5].live);
+        bringup_assert_rolled_back(pdev, c_gpu, rst, 0);
+        assert(!pdev->dev.mock_dma[4].live && !pdev->dev.mock_dma[5].live);
         assert(!pdev->dev.mock_dma[0].live && !pdev->dev.mock_dma[1].live &&
                !pdev->dev.mock_dma[2].live && !pdev->dev.mock_dma[3].live);
         assert(nv_rs_mock_recs_live == 0 && pdev->dev.mock_dev_refs == dev_refs_base &&
                nv_rs_mock_module_refs == 0);
-
-        /* A subsequent probe+remove with confirmed reset still leaves the pinned PMU DMA untouched. */
-        tegra_gv11b_bringup = 1U;
-        assert(nv_rs_platform_probe(pdev) == 0);
-        nv_rs_platform_remove(pdev);
-        assert(pdev->dev.mock_dma[4].live && pdev->dev.mock_dma[5].live);
-        assert(pdev->dev.mock_dma_allocs - pdev->dev.mock_dma_frees == 2);
-        assert(nv_rs_mock_recs_live == 0 && pdev->dev.mock_dev_refs == dev_refs_base &&
-               nv_rs_mock_module_refs == 0);
-        pdev->dev.mock_dma[4].live = false;
-        pdev->dev.mock_dma[5].live = false;
-        tegra_gv11b_bringup = 4U;
+        assert(pdev->dev.mock_dma_allocs == pdev->dev.mock_dma_frees);
     }
 
     /* Failed reset_control_assert retains bring-up DMA even when runtime PM reports suspended,
@@ -448,8 +465,8 @@ static void test_cold_bringup(struct platform_device *pdev, struct clk *c_gpu,
         assert(pdev->dev.mock_dma_allocs == pdev->dev.mock_dma_frees);
     }
 
-    /* ACR -EBUSY combined with failed reset_control_assert: PMU DMA stays permanently pinned
-     * (without leaking records), FB pages stay retained until a later confirmed reset reclaims them. */
+    /* ACR -EBUSY combined with unconfirmed reset: all 5 published buffers (3 FB + 2 ACR)
+     * are retained with ownership records and reclaimed cleanly on a later confirmed reset. */
     {
         int dev_refs_base = pdev->dev.mock_dev_refs;
 
@@ -461,22 +478,26 @@ static void test_cold_bringup(struct platform_device *pdev, struct clk *c_gpu,
         assert(pdev->dev.mock_dma[1].live && pdev->dev.mock_dma[2].live &&
                pdev->dev.mock_dma[3].live && pdev->dev.mock_dma[4].live &&
                pdev->dev.mock_dma[5].live);
-        assert(nv_rs_mock_recs_live == 3 && nv_rs_mock_module_refs == 3 &&
-               pdev->dev.mock_dev_refs == dev_refs_base + 3);
+        assert(nv_rs_mock_recs_live == 5 && nv_rs_mock_module_refs == 5 &&
+               pdev->dev.mock_dev_refs == dev_refs_base + 5);
         assert(pdev->dev.mock_dma_allocs - pdev->dev.mock_dma_frees == 5);
+
+        /* Rebind at level 4 while assert still fails is refused with -EBUSY. */
+        assert(nv_rs_platform_probe(pdev) == -EBUSY);
+        assert(nv_rs_mock_bringup.fb_calls == 1);
+        assert(nv_rs_mock_recs_live == 5 && nv_rs_mock_module_refs == 5 &&
+               pdev->dev.mock_dev_refs == dev_refs_base + 5);
 
         rst->assert_rc = 0;
         tegra_gv11b_bringup = 1U;
         assert(nv_rs_platform_probe(pdev) == 0);
         nv_rs_platform_remove(pdev);
         assert(!pdev->dev.mock_dma[0].live && !pdev->dev.mock_dma[1].live &&
-               !pdev->dev.mock_dma[2].live && !pdev->dev.mock_dma[3].live);
-        assert(pdev->dev.mock_dma[4].live && pdev->dev.mock_dma[5].live);
+               !pdev->dev.mock_dma[2].live && !pdev->dev.mock_dma[3].live &&
+               !pdev->dev.mock_dma[4].live && !pdev->dev.mock_dma[5].live);
         assert(nv_rs_mock_recs_live == 0 && nv_rs_mock_module_refs == 0 &&
                pdev->dev.mock_dev_refs == dev_refs_base);
-        assert(pdev->dev.mock_dma_allocs - pdev->dev.mock_dma_frees == 2);
-        pdev->dev.mock_dma[4].live = false;
-        pdev->dev.mock_dma[5].live = false;
+        assert(pdev->dev.mock_dma_allocs == pdev->dev.mock_dma_frees);
     }
 
     /* GR bring-up: ECC-fused parts are refused before GR is touched; GR timeouts roll back. */
@@ -560,54 +581,119 @@ static void test_cold_bringup(struct platform_device *pdev, struct clk *c_gpu,
     }
 
     /* Genpd-backed device (pm_domain != NULL, no rst_gpu): failed domain power-off retains
-     * published bring-up DMA even when runtime PM reports suspended; GENPD_NOTIFY_OFF frees
-     * published DMA immediately and reclaims any previously retained bring-up DMA. */
+     * published bring-up DMA and keeps the genpd watch armed across detach; post-detach
+     * GENPD_NOTIFY_OFF reclaims all 5 buffers without rebinding, and rebind >= 3 while
+     * awaiting stop returns -EBUSY without overlapping FB/ACR bring-up. */
     {
         int dummy_genpd = 1;
         int dev_refs_base = pdev->dev.mock_dev_refs;
+        struct reset_control *saved_rst = pdev->rst_gpu;
 
+        pdev->rst_gpu = NULL;
         pdev->dev.pm_domain = &dummy_genpd;
         pdev->dev.mock_pm_stay_active = false;
 
-        /* Unconfirmed genpd power-off retains all 5 published bring-up buffers. */
+        /* Unconfirmed genpd power-off retains all 5 buffers and leaves genpd watch active. */
         tegra_gv11b_bringup = 5U;
         bringup_reset_mocks(pdev, true, true);
         pdev->dev.mock_genpd_poweroff_fail = true;
         assert(nv_rs_platform_probe(pdev) == 0);
         assert(pdev->dev.mock_genpd_nb != NULL);
         nv_rs_platform_remove(pdev);
-        assert(pdev->dev.mock_genpd_nb == NULL);
+        assert(pdev->dev.mock_genpd_nb != NULL);
         assert(pm_runtime_status_suspended(&pdev->dev));
-        bringup_assert_rolled_back(pdev, c_gpu, rst, 5);
+        assert(!nv_rs_mock_gpu_in_use && !pdev->dev.pm_enabled);
+        assert(nv_rs_mock_recs_live == 5 && nv_rs_mock_module_refs == 5 &&
+               pdev->dev.mock_dev_refs == dev_refs_base + 6);
         assert(pdev->dev.mock_dma[1].live && pdev->dev.mock_dma[2].live &&
                pdev->dev.mock_dma[3].live && pdev->dev.mock_dma[4].live &&
                pdev->dev.mock_dma[5].live);
+
+        /* Rebind at levels 3 and 5 while GENPD_NOTIFY_OFF has not fired returns -EBUSY. */
+        tegra_gv11b_bringup = 3U;
+        assert(nv_rs_platform_probe(pdev) == -EBUSY);
+        assert(nv_rs_mock_bringup.fb_calls == 1);
+        assert(pdev->dev.mock_genpd_nb != NULL);
+        assert(nv_rs_mock_recs_live == 5 && nv_rs_mock_module_refs == 5 &&
+               pdev->dev.mock_dev_refs == dev_refs_base + 6);
+
+        tegra_gv11b_bringup = 5U;
+        assert(nv_rs_platform_probe(pdev) == -EBUSY);
+        assert(nv_rs_mock_bringup.fb_calls == 1);
+
+        /* Level <= 2 remains allowed while awaiting stop. */
+        tegra_gv11b_bringup = 2U;
+        assert(nv_rs_platform_probe(pdev) == 0);
+        nv_rs_platform_remove(pdev);
+        assert(pdev->dev.mock_genpd_nb != NULL);
+        assert(nv_rs_mock_recs_live == 5 && nv_rs_mock_module_refs == 5 &&
+               pdev->dev.mock_dev_refs == dev_refs_base + 6);
+
+        /* Post-detach GENPD_NOTIFY_OFF without rebinding reclaims all 5 buffers and unregisters. */
+        pdev->dev.mock_genpd_poweroff_fail = false;
+        nv_rs_mock_fire_genpd_off(&pdev->dev);
+        assert(pdev->dev.mock_genpd_nb == NULL);
+        assert(nv_rs_mock_recs_live == 0 && nv_rs_mock_module_refs == 0 &&
+               pdev->dev.mock_dev_refs == dev_refs_base);
+        assert(pdev->dev.mock_dma_allocs == pdev->dev.mock_dma_frees);
+
+        /* Re-test unconfirmed power-off reclaimed synchronously on subsequent probe before resume
+         * when GENPD_NOTIFY_OFF fired while detached but before reclaim_work ran. */
+        tegra_gv11b_bringup = 5U;
+        bringup_reset_mocks(pdev, true, true);
+        pdev->dev.mock_genpd_poweroff_fail = true;
+        assert(nv_rs_platform_probe(pdev) == 0);
+        nv_rs_platform_remove(pdev);
+        assert(pdev->dev.mock_genpd_nb != NULL && nv_rs_mock_recs_live == 5);
+        pdev->dev.mock_genpd_poweroff_fail = false;
+        assert(pdev->dev.mock_genpd_nb->notifier_call(
+                   pdev->dev.mock_genpd_nb, GENPD_NOTIFY_OFF, &pdev->dev) == NOTIFY_OK);
+        assert(nv_rs_mock_recs_live == 5);
+        nv_rs_mock_bringup.fb_calls = 0;
+        nv_rs_mock_bringup.acr_calls = 0;
+        nv_rs_mock_bringup.gr_calls = 0;
+        assert(nv_rs_platform_probe(pdev) == 0);
+        assert(nv_rs_mock_bringup.fb_calls == 1 && nv_rs_mock_bringup.acr_calls == 1 &&
+               nv_rs_mock_bringup.gr_calls == 1);
+        nv_rs_platform_remove(pdev);
+        assert(pdev->dev.mock_genpd_nb == NULL);
+        assert(nv_rs_mock_recs_live == 0 && nv_rs_mock_module_refs == 0 &&
+               pdev->dev.mock_dev_refs == dev_refs_base);
+        assert(pdev->dev.mock_dma_allocs == pdev->dev.mock_dma_frees);
+
+        /* Direct-reset overlap gate: retained DMA blocks bringup >= 3 while reset fails,
+         * and fresh bringup=5 reclaims & succeeds once reset assertion works. */
+        pdev->dev.pm_domain = NULL;
+        pdev->rst_gpu = saved_rst;
+        tegra_gv11b_bringup = 5U;
+        bringup_reset_mocks(pdev, true, true);
+        rst->assert_rc = -EIO;
+        assert(nv_rs_platform_probe(pdev) == 0);
+        nv_rs_platform_remove(pdev);
         assert(nv_rs_mock_recs_live == 5 && nv_rs_mock_module_refs == 5 &&
                pdev->dev.mock_dev_refs == dev_refs_base + 5);
 
-        /* Subsequent probe+remove with GENPD_NOTIFY_OFF firing reclaims all 5 retained buffers. */
-        pdev->dev.mock_genpd_poweroff_fail = false;
-        tegra_gv11b_bringup = 1U;
-        assert(nv_rs_platform_probe(pdev) == 0);
-        nv_rs_platform_remove(pdev);
-        assert(pdev->dev.mock_genpd_nb == NULL);
-        bringup_assert_rolled_back(pdev, c_gpu, rst, 0);
-        assert(nv_rs_mock_recs_live == 0 && nv_rs_mock_module_refs == 0 &&
-               pdev->dev.mock_dev_refs == dev_refs_base);
-        assert(pdev->dev.mock_dma_allocs == pdev->dev.mock_dma_frees);
-
-        /* Full bring-up=5 probe+remove with GENPD_NOTIFY_OFF frees published DMA cleanly. */
+        tegra_gv11b_bringup = 3U;
+        assert(nv_rs_platform_probe(pdev) == -EBUSY);
+        assert(nv_rs_mock_bringup.fb_calls == 1);
         tegra_gv11b_bringup = 5U;
-        bringup_reset_mocks(pdev, true, true);
+        assert(nv_rs_platform_probe(pdev) == -EBUSY);
+        assert(nv_rs_mock_bringup.fb_calls == 1);
+        assert(nv_rs_mock_recs_live == 5 && nv_rs_mock_module_refs == 5 &&
+               pdev->dev.mock_dev_refs == dev_refs_base + 5);
+
+        rst->assert_rc = 0;
+        nv_rs_mock_bringup.fb_calls = 0;
+        nv_rs_mock_bringup.acr_calls = 0;
+        nv_rs_mock_bringup.gr_calls = 0;
         assert(nv_rs_platform_probe(pdev) == 0);
+        assert(nv_rs_mock_bringup.fb_calls == 1 && nv_rs_mock_bringup.acr_calls == 1 &&
+               nv_rs_mock_bringup.gr_calls == 1);
         nv_rs_platform_remove(pdev);
-        assert(pdev->dev.mock_genpd_nb == NULL);
         bringup_assert_rolled_back(pdev, c_gpu, rst, 0);
         assert(nv_rs_mock_recs_live == 0 && nv_rs_mock_module_refs == 0 &&
                pdev->dev.mock_dev_refs == dev_refs_base);
         assert(pdev->dev.mock_dma_allocs == pdev->dev.mock_dma_frees);
-
-        pdev->dev.pm_domain = NULL;
     }
 
     /* Pre-publish failures in Rust FB/ACR bring-up free unpublished buffers immediately even
@@ -690,6 +776,36 @@ static void test_cold_bringup(struct platform_device *pdev, struct clk *c_gpu,
 
         pdev->dev.mock_genpd_add_fail = 0;
         pdev->dev.pm_domain = NULL;
+    }
+
+    /* Missing both pm_domain and rst_gpu refuses bringup >= 3 with -EOPNOTSUPP while
+     * bringup <= 2 succeeds and direct nv_rs_platform_fb_bringup returns -EOPNOTSUPP. */
+    {
+        int dev_refs_base = pdev->dev.mock_dev_refs;
+        struct reset_control *saved_rst = pdev->rst_gpu;
+
+        pdev->rst_gpu = NULL;
+        pdev->dev.pm_domain = NULL;
+        tegra_gv11b_bringup = 3U;
+        bringup_reset_mocks(pdev, true, true);
+        assert(nv_rs_platform_probe(pdev) == -EOPNOTSUPP);
+        assert(nv_rs_mock_bringup.fb_calls == 0);
+        assert(!nv_rs_mock_gpu_in_use && nv_rs_mock_fw_held == 0 && nv_rs_mock_kv_live == 0);
+        assert(c_gpu->enabled == 0 && !pdev->dev.pm_enabled);
+        assert(nv_rs_mock_recs_live == 0 && nv_rs_mock_module_refs == 0 &&
+               pdev->dev.mock_dev_refs == dev_refs_base);
+
+        tegra_gv11b_bringup = 2U;
+        bringup_reset_mocks(pdev, true, true);
+        assert(nv_rs_platform_probe(pdev) == 0);
+        g = (struct nv_rs_platform_gpu *)platform_get_drvdata(pdev);
+        assert(g && nv_rs_platform_fb_bringup(g) == -EOPNOTSUPP);
+        nv_rs_platform_remove(pdev);
+        assert(!nv_rs_mock_gpu_in_use && nv_rs_mock_fw_held == 0 && nv_rs_mock_kv_live == 0);
+        assert(c_gpu->enabled == 0 && !pdev->dev.pm_enabled);
+        assert(pdev->dev.mock_dma_allocs == pdev->dev.mock_dma_frees);
+
+        pdev->rst_gpu = saved_rst;
     }
 
     /* Mock DMA pool rejects frees whose size mismatches the recorded allocation size. */
@@ -1377,6 +1493,7 @@ int main(void) {
 
     nv_rs_platform_driver_unregister();
     assert(nv_rs_mock_plat_registered == 0);
+    assert(nv_rs_mock_watches_live == 0);
     test_platform_hwmon_live_poll();
     test_platform_io_vma_revocation();
     printf("platform_driver.c host fixture: PASS\n");

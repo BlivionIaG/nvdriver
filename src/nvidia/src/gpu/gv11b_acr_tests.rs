@@ -1148,4 +1148,53 @@ fn gv11b_run_pmu_hs_acr_failures() {
         );
         assert!(m.writes_to(PMU_BAR0_ERROR_STATUS).is_empty());
     }
+
+    // Stuck ENGINE_RESET readback after assert or deassert aborts reset_pmu cleanly before scrub poll.
+    {
+        let mut m = Mock::pmu(0);
+        m.pmu_engine_fault_at = Some((1, 0));
+        let mut delays = 0u32;
+        assert_eq!(
+            reset_pmu(&mut m, &mut |us| delays += us),
+            Err(Error::Io(GENERIC))
+        );
+        assert_eq!(m.writes_to(PMU_ENGINE), [ENGINE_RESET]);
+        assert_eq!(delays, 0);
+        assert!(!m.reads.contains(&PMU_DMACTL));
+
+        let mut m = Mock::pmu(0);
+        m.pmu_engine_fault_at = Some((3, ENGINE_RESET));
+        let mut delays = 0u32;
+        assert_eq!(
+            reset_pmu(&mut m, &mut |us| delays += us),
+            Err(Error::Io(GENERIC))
+        );
+        assert_eq!(m.writes_to(PMU_ENGINE), [ENGINE_RESET, 0]);
+        assert_eq!(delays, RESET_HOLD_US);
+        assert!(!m.reads.contains(&PMU_DMACTL));
+    }
+
+    // PRI faults on PMU_HWCFG abort with Error::Io(GENERIC) without invoking on_publish.
+    for bad in [u32::MAX, 0xbad0_0000u32] {
+        let mut m = Mock::pmu(0);
+        m.regs.insert(PMU_HWCFG, bad);
+        let mut published = false;
+        let f = acr_file();
+        let img = parse_hs_acr_image(&f).unwrap();
+        assert_eq!(
+            run_pmu_hs_acr_with_publish(
+                &mut m,
+                |_| {},
+                &f,
+                &img,
+                AcrImage::Prod,
+                &NCOH_INST,
+                || published = true
+            ),
+            Err(Error::Io(GENERIC))
+        );
+        assert!(!published);
+        assert!(m.writes_to(PMU_NEW_INSTBLK).is_empty());
+        assert!(m.writes_to(PMU_IMEMC).is_empty());
+    }
 }

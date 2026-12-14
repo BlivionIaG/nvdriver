@@ -802,10 +802,16 @@ fn assert_pmu_reset<R: RegisterIo>(io: &mut R) -> Result<(), QuiesceFailure> {
 /// `gv11b_pmu_engine_reset`: pulse `0x10a3c0` bit 0, then wait for IMEM/DMEM scrub.
 fn reset_pmu<R: RegisterIo, D: FnMut(u32)>(io: &mut R, delay: &mut D) -> Result<(), Error> {
     modify(io, PMU_ENGINE, ENGINE_RESET, ENGINE_RESET)?;
-    let _ = read_checked(io, PMU_ENGINE)?;
+    let asserted = read_checked(io, PMU_ENGINE)?;
+    if asserted & ENGINE_RESET == 0 {
+        return Err(Error::Io(GENERIC));
+    }
     delay(RESET_HOLD_US);
     modify(io, PMU_ENGINE, ENGINE_RESET, 0)?;
-    let _ = read_checked(io, PMU_ENGINE)?;
+    let deasserted = read_checked(io, PMU_ENGINE)?;
+    if deasserted & ENGINE_RESET != 0 {
+        return Err(Error::Io(GENERIC));
+    }
     if !poll(io, delay, PMU_DMACTL, DMACTL_SCRUBBING, 0, SCRUB_POLLS)? {
         return Err(Error::ScrubTimeout);
     }
@@ -869,7 +875,7 @@ fn load_imem<R: RegisterIo>(
 }
 
 fn check_hwcfg<R: RegisterIo>(io: &mut R, img: &HsAcrImage) -> Result<(), Error> {
-    let hwcfg = io.read32(PMU_HWCFG)?;
+    let hwcfg = read_checked(io, PMU_HWCFG)?;
     // `PMU_IMEMC` destination address field is 16-bit (`[15:0]`, 64 KiB).
     let imem = ((hwcfg & 0x1ff) * BLOCK).min(0x1_0000);
     let dmem = ((hwcfg >> 9) & 0x1ff) * BLOCK;

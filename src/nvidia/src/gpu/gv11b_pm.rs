@@ -279,6 +279,13 @@ pub enum PmEvent {
     Busy,
     Railgate,
     /// Platform executor completed the matching `PowerOff(op_id)` or `PowerCycle(op_id)`.
+    ///
+    /// Delivery order with `RuntimeFault`: any `RuntimeFault` raised while the
+    /// retiring `PowerOff(op_id)` or `PowerCycle(op_id)` operation is active MUST
+    /// be delivered BEFORE `PowerOffDone(op_id)` so a fatal fault settles in
+    /// `Failed(fatal)` rather than being rejected in `Railgated` and allowing a
+    /// subsequent `PowerOn`. A clean completion with no queued fault still
+    /// enters `Railgated` and permits boot.
     PowerOffDone(u64),
     /// Platform executor aborted the matching `PowerOff(op_id)` / `PowerCycle(op_id)`
     /// after hardware power/quiescence state may have been altered.
@@ -358,7 +365,15 @@ pub enum PmAction {
     RunStage(Gv11bStage),
     /// Bring-up complete; the GPU is usable.
     Ready,
-    /// Nothing to do.
+    /// Nothing new to dispatch.
+    ///
+    /// Note on in-flight DMA pins: when `step()` returns `PmAction::None` while
+    /// a `PowerOff` or `PowerCycle` is already in flight and `state()` carries
+    /// `pending_pin: Some(_)` (from a pin-class or unquiesced fault), the
+    /// executor MUST honor `pending_pin` and keep DMA buffers pinned
+    /// immediately (before releasing DMA buffers on any error or teardown path)
+    /// while waiting for the in-flight power operation to settle, rather than
+    /// starting a second platform reset prematurely.
     None,
     /// Remove partition power (railgate entry); report completion with `op_id`.
     /// Before cutting hardware power, the executor must re-check `state()` for

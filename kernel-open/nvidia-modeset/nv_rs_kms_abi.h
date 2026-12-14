@@ -300,6 +300,7 @@ struct nv_rs_kms_ops {
 	int (*check_fd_memory)(struct nv_rs_kms_device *dev);
 };
 
-int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops, size_t out_size);
+int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops);
+int nv_rs_kms_get_ops_checked(struct nv_rs_kms_ops *out_ops, size_t out_size);
 
 #endif /* _NV_RS_KMS_ABI_H_ */

@@ -1195,8 +1195,10 @@ static void nv_rs_ms_cb_remove(u32 gpu_id)
 	mutex_lock(&nv_rs_kms_open_lock);
 	mutex_lock(&nv_rs_kms_lock);
 	list_for_each_entry(iter, &nv_rs_kms_devices, link) {
-		if (iter->gpu_id == gpu_id)
+		if (iter->gpu_id == gpu_id) {
 			iter->retired = true;
+			iter->rm_open = false;
+		}
 	}
 	mutex_unlock(&nv_rs_kms_lock);
 	mutex_unlock(&nv_rs_kms_open_lock);
@@ -2190,7 +2192,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 			if (existing->gpu_id == gpu_id && !existing->retired &&
 			    existing->refcount > 0) {
 				if (kms_is_render_only_soc(existing) &&
-				    !existing->rm_open && existing->h_client == 0U)
+				    (!existing->rm_client_ready || existing->h_client == 0U))
 					break; /* Drop to nv_rs_kms_open_lock path for kms_try_attach_rm_locked(). */
 				if (existing->h_client != 0U)
 					kms_dp_adopt_retained_cleanups_locked(existing);
@@ -2893,7 +2895,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		kfree(dev->session_retention);
 		dev->session_retention = NULL;
 	}
-	if (dev->rm_open) {
+	if (dev->rm_open && !dev->retired) {
 		nv_rs_modeset_close_gpu(dev->gpu_id, NULL);
 		dev->rm_open = false;
 	}
@@ -3506,9 +3508,9 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 	entry->mem.no_scanout = (flags & 1U) ? 1 : 0;
 	entry->mem.refcount = 1;
 
-	/* Preserve RM-exportable ownership (`0x00003d05`) on an active RM display client even
+	/* Preserve RM-exportable ownership (`0x00003d05`) on an active RM client even
 	 * when dynamic BAR1 fell back to system pages. */
-	if (dev->rm_disp_ready && dev->h_client != 0)
+	if (dev->rm_client_ready && dev->h_client != 0)
 		(void)kms_attach_sysmem_rm_handle(dev, entry);
 
 	mutex_lock(&nv_rs_kms_lock);
@@ -6602,7 +6604,7 @@ static void kms_release_issuer_permissions(u64 issuer_id)
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 }
 
-int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops, size_t out_size)
+int nv_rs_kms_get_ops_checked(struct nv_rs_kms_ops *out_ops, size_t out_size)
 {
 	if (!out_ops || out_size != sizeof(*out_ops))
 		return -EINVAL;
@@ -6639,7 +6641,7 @@ int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops, size_t out_size)
 	out_ops->check_fd_memory         = kms_check_fd_memory;
 	return 0;
 }
-EXPORT_SYMBOL(nv_rs_kms_get_ops);
+EXPORT_SYMBOL(nv_rs_kms_get_ops_checked);
 
 /* ---- Userspace /dev/nvidia-rs-modeset (/dev/nvidia-modeset) chardev ---- */
 

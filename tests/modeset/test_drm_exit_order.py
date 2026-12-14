@@ -24,31 +24,42 @@ def function_body(src, name):
 class DrmExitOrder(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.body = function_body(SRC.read_text(), "nv_rs_drm_exit")
+        src = SRC.read_text()
+        cls.exit_body = function_body(src, "nv_rs_drm_exit")
+        cls.stop_body = function_body(src, "nv_rs_drm_stop_and_drain_devices")
 
-    def test_exit_found(self):
-        self.assertIsNotNone(self.body)
+    def test_exit_and_stop_helper_found(self):
+        self.assertIsNotNone(self.exit_body)
+        self.assertIsNotNone(self.stop_body)
+
+    def test_exit_calls_stop_and_drain_devices(self):
+        exit_body = self.exit_body or ""
+        stop = exit_body.find("nv_rs_drm_stop_and_drain_devices()")
+        destroy_wq = exit_body.find("destroy_workqueue(nv_rs_fence_wq)")
+        self.assertNotEqual(stop, -1, "nv_rs_drm_exit() must call nv_rs_drm_stop_and_drain_devices()")
+        if destroy_wq != -1:
+            self.assertLess(stop, destroy_wq)
 
     def test_heads_shut_down_before_callbacks_disconnect(self):
-        body = self.body or ""
+        body = self.stop_body or ""
         shutdown = body.find("drm_atomic_helper_shutdown(")
         disconnect = body.find("set_drm_callbacks(NULL)")
         self.assertNotEqual(disconnect, -1, "set_drm_callbacks(NULL) not found")
-        self.assertNotEqual(shutdown, -1, "no drm_atomic_helper_shutdown() in nv_rs_drm_exit")
+        self.assertNotEqual(shutdown, -1, "no drm_atomic_helper_shutdown() in nv_rs_drm_stop_and_drain_devices")
         self.assertLess(shutdown, disconnect,
                         "heads must be shut down while the vblank callback is still connected")
 
     def test_shutdown_not_under_list_lock(self):
         # nv_rs_drm_cb_vblank() takes nv_rs_drm_list_lock to deliver the vblanks the shutdown
         # commit waits for, so the shutdown itself must run with that lock dropped.
-        body = self.body or ""
+        body = self.stop_body or ""
         shutdown = body.find("drm_atomic_helper_shutdown(")
         before = body[:shutdown]
         self.assertEqual(before.count("mutex_lock(&nv_rs_drm_list_lock)"),
                          before.count("mutex_unlock(&nv_rs_drm_list_lock)"))
 
     def test_devices_pinned_across_shutdown(self):
-        body = self.body or ""
+        body = self.stop_body or ""
         self.assertIn("drm_dev_get(", body)
         self.assertIn("drm_dev_put(", body)
 

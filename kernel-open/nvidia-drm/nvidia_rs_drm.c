@@ -1973,17 +1973,6 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 			ret = -EFAULT;
 			goto out_exit;
 		}
-		/*
-		 * kms_import_memory_fd only provides a kernel-mappable BAR1
-		 * physical address for vidmem exports (is_vidmem != 0); reject
-		 * sysmem FD-backed PRIME fence contexts early on all slots
-		 * (sysmem contexts use the 8-byte internal import ID path with
-		 * mem->pages).
-		 */
-		if (!raw[0x18]) {
-			ret = -EOPNOTSUPP;
-			goto out_exit;
-		}
 		memcpy(&export_fd, raw, sizeof(export_fd));
 		mem = nv_kms.import_memory_fd(nv_dev->kms_dev, export_fd,
 					      p->size, raw[0x18]);
@@ -3952,7 +3941,7 @@ static int __init nv_rs_drm_init(void)
 	int ret;
 
 	nv_rs_drm_exiting = false;
-	ret = nv_rs_kms_get_ops(&nv_kms, sizeof(nv_kms));
+	ret = nv_rs_kms_get_ops_checked(&nv_kms, sizeof(nv_kms));
 	if (ret)
 		return ret;
 

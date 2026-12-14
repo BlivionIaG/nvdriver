@@ -117,6 +117,14 @@ fn sys_aperture(aperture: Aperture) -> Result<u32, Error> {
     }
 }
 
+fn read_checked<R: RegisterIo>(io: &mut R, reg: u32) -> Result<u32, Error> {
+    let value = io.read32(reg)?;
+    if crate::gpu::gv11b_acr::is_pri_error(value) {
+        return Err(Error::Io(NvStatus(0xffff)));
+    }
+    Ok(value)
+}
+
 /// Reads `reg` up to `polls` times until `reg & mask` is non-zero (`set`)
 /// or zero (`!set`).
 fn poll<R: RegisterIo>(
@@ -127,7 +135,7 @@ fn poll<R: RegisterIo>(
     polls: u32,
 ) -> Result<(), Error> {
     for _ in 0..polls {
-        if (io.read32(reg)? & mask != 0) == set {
+        if (read_checked(io, reg)? & mask != 0) == set {
             return Ok(());
         }
     }
@@ -135,10 +143,7 @@ fn poll<R: RegisterIo>(
 }
 
 fn set_bits<R: RegisterIo>(io: &mut R, reg: u32, mask: u32, bits: u32) -> Result<(), Error> {
-    let value = io.read32(reg)?;
-    if crate::gpu::gv11b_acr::is_pri_error(value) {
-        return Err(Error::Io(NvStatus(0xffff)));
-    }
+    let value = read_checked(io, reg)?;
     io.write32(reg, (value & !mask) | bits)?;
     Ok(())
 }
@@ -152,7 +157,7 @@ pub fn privring_enumerate_with_delay<R: RegisterIo, D: FnMut(u32)>(
 ) -> Result<(), Error> {
     io.write32(PRI_RINGMASTER_COMMAND, PRI_RINGMASTER_ENUMERATE_AND_START)?;
     for i in 0..polls {
-        if io.read32(PRI_RINGMASTER_COMMAND)? == 0 {
+        if read_checked(io, PRI_RINGMASTER_COMMAND)? == 0 {
             return Ok(());
         }
         if i + 1 < polls {
@@ -586,6 +591,41 @@ mod tests {
         assert_eq!(r, Err(Error::Timeout));
         assert_eq!(io.len, 3);
         assert_eq!(io.writes(), 0);
+    }
+
+    #[test]
+    fn gv11b_privring_rejects_pri_errors_immediately() {
+        for bad in [0xbad0_0001u32, u32::MAX] {
+            let mut io = Mock::new().busy(PRI_RINGMASTER_COMMAND, bad, 1);
+            let mut delays = 0u32;
+            assert_eq!(
+                privring_enumerate_with_delay(&mut io, PRIVRING_POLLS, |_| delays += 1),
+                Err(Error::Io(NvStatus(0xffff)))
+            );
+            assert_eq!(delays, 0);
+            assert_eq!(
+                io.ops(),
+                &[
+                    Some(Op::W(
+                        PRI_RINGMASTER_COMMAND,
+                        PRI_RINGMASTER_ENUMERATE_AND_START
+                    )),
+                    Some(Op::R(PRI_RINGMASTER_COMMAND)),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn gv11b_invalidate_rejects_pri_errors_in_poll() {
+        for bad in [0xbad0_0001u32, 0xbad0_8000u32, u32::MAX] {
+            let mut io = Mock::new().with(FB_MMU_CTRL, bad);
+            assert_eq!(
+                mmu_invalidate_pdb_sysmem(&mut io, 0x1000, Aperture::SystemCoherent, 4),
+                Err(Error::Io(NvStatus(0xffff)))
+            );
+            assert_eq!(io.ops(), &[Some(Op::R(FB_MMU_CTRL))]);
+        }
     }
 
     #[test]

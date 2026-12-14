@@ -2424,6 +2424,7 @@ pub(crate) unsafe fn activate_runtime(
                 f.bios_oem_version = oem;
             }
             f.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
+            refresh_live_pcie_link_caps(f, pci);
             populate_live_inforom(pci, &mut f.props);
             unsafe extern "C" {
                 fn nv_rs_pci_pdev(pci: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
@@ -2462,6 +2463,17 @@ pub(crate) unsafe fn activate_runtime(
     Ok(())
 }
 
+/// Refreshes live PCIe Link Capabilities and Link Control/Status from PCIe config space
+/// (reusing `Ga10xGpu::link_caps_for_pci`) for pre-GSP GPUs.
+#[cfg(not(nv_rs_edu_guest))]
+fn refresh_live_pcie_link_caps(
+    facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
+    pci: *mut core::ffi::c_void,
+) {
+    let caps = crate::ga10x::Ga10xGpu::link_caps_for_pci(pci);
+    facts.pcie_link_caps = (caps.gpu != 0 && caps.gpu_ctrl_status != 0).then_some(caps);
+}
+
 /// Refreshes live per-GPU temperature, clocks, hardware GPU/memory
 /// utilization, rail voltage, and hardware board power draw into `GpuFacts`.
 #[cfg(not(nv_rs_edu_guest))]
@@ -2493,46 +2505,78 @@ pub(crate) unsafe fn update_live_telemetry(
         let Some(f) = node.gpus.facts_mut(gpu_id) else {
             return;
         };
+        refresh_live_pcie_link_caps(f, pci);
         let rd = |off: u64| -> u32 {
             let mut v = 0u32;
             let _ = nv_rs_pci_read32(pci, off, &mut v);
             v
         };
-        let raw_temp = rd(0x2_0400);
-        if (raw_temp >> 20) != 0xbad && raw_temp != u32::MAX {
-            let c = (raw_temp & 0x1ff) as i32;
-            if (1..=125).contains(&c) {
-                f.temp_celsius = c;
-            } else {
-                // Fail-safe (#141): clear stale temperature when sensor reading is out of range.
-                f.temp_celsius = 0;
+        // Fail-safe (#141): no usable reading clears a stale temperature.
+        let sensor = nv_rs_core::gpu::thermal_power::DieSensor::for_pmc_boot0(f.boot0);
+        f.temp_celsius =
+            nv_rs_core::gpu::thermal_power::die_temperature_celsius(sensor, |reg| {
+                rd(u64::from(reg))
+            })
+            .unwrap_or(0);
+        let mut pwm0 = 0u32;
+        let mut pwm1 = 0u32;
+        f.live_fan_pwm_fxp16 = if nv_rs_pci_read32(
+            pci,
+            u64::from(nv_rs_core::gpu::fan_cooler::NV_THERM_PWM0_SHARED),
+            &mut pwm0,
+        ) == 0
+            && nv_rs_pci_read32(
+                pci,
+                u64::from(nv_rs_core::gpu::fan_cooler::NV_THERM_PWM1_SHARED),
+                &mut pwm1,
+            ) == 0
+        {
+            nv_rs_core::gpu::fan_cooler::read_live_pwm_fxp16(pwm0, pwm1)
+        } else {
+            None
+        };
+        if matches!(f.arch()[0], 0x110 | 0x120) {
+            let clocks = nv_rs_core::gpu::maxwell_clock::live_core_clocks_khz(|off| {
+                let mut v = 0;
+                (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0).then_some(v)
+            });
+            if let Some(khz) = clocks.gpc_khz {
+                f.live_gpc_khz = khz;
+            }
+            if let Some(khz) = clocks.xbar_khz {
+                f.live_xbar_khz = khz;
+            }
+            if let Some(khz) = clocks.sys_khz {
+                f.live_sys_khz = khz;
+            }
+            if let Some(khz) = clocks.nvd_khz {
+                f.live_nvd_khz = khz;
             }
         } else {
-            f.temp_celsius = 0;
-        }
-        let read_nafll_khz = |reg: u64| -> Option<u32> {
-            let v = rd(reg);
-            if (v >> 20) == 0xbad || v == u32::MAX {
-                return None;
+            let read_nafll_khz = |reg: u64| -> Option<u32> {
+                let v = rd(reg);
+                if (v >> 20) == 0xbad || v == u32::MAX {
+                    return None;
+                }
+                let ndiv = (v >> 4) & 0x1ff;
+                if (40..=300).contains(&ndiv) {
+                    Some(ndiv * 7_500)
+                } else {
+                    None
+                }
+            };
+            if let Some(khz) = read_nafll_khz(0x13_2a58) {
+                f.live_gpc_khz = khz;
             }
-            let ndiv = (v >> 4) & 0x1ff;
-            if (40..=300).contains(&ndiv) {
-                Some(ndiv * 7_500)
-            } else {
-                None
+            if let Some(khz) = read_nafll_khz(0x13_6458) {
+                f.live_xbar_khz = khz;
             }
-        };
-        if let Some(khz) = read_nafll_khz(0x13_2a58) {
-            f.live_gpc_khz = khz;
-        }
-        if let Some(khz) = read_nafll_khz(0x13_6458) {
-            f.live_xbar_khz = khz;
-        }
-        if let Some(khz) = read_nafll_khz(0x13_6e58) {
-            f.live_sys_khz = khz;
-        }
-        if let Some(khz) = read_nafll_khz(0x13_6658) {
-            f.live_nvd_khz = khz;
+            if let Some(khz) = read_nafll_khz(0x13_6e58) {
+                f.live_sys_khz = khz;
+            }
+            if let Some(khz) = read_nafll_khz(0x13_6658) {
+                f.live_nvd_khz = khz;
+            }
         }
         let mut invalidate_hwmon_mem_clk = false;
         if mclk_khz >= 400_000 {
@@ -2545,7 +2589,13 @@ pub(crate) unsafe fn update_live_telemetry(
             let profile =
                 profile_for_arch_impl((boot_id.boot0_arch >> 4) as u8, boot_id.boot0_impl as u8);
             let live_mclk_khz = match profile.map(|p| p.id) {
-                Some(ChipId::Gm107) => nv_rs_core::gpu::gm107_clock::live_mclk_khz(|off| {
+                Some(
+                    ChipId::Gm107
+                    | ChipId::Gm108
+                    | ChipId::Gm200
+                    | ChipId::Gm204
+                    | ChipId::Gm206,
+                ) => nv_rs_core::gpu::gm107_clock::live_mclk_khz(|off| {
                     let mut v = 0;
                     (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0).then_some(v)
                 }),
@@ -2569,7 +2619,11 @@ pub(crate) unsafe fn update_live_telemetry(
             }
         }
         if let Some(uv) = hw_volt_uv {
-            if (500_000..=1_200_000).contains(&uv) {
+            if (500_000..=1_500_000).contains(&uv) {
+                f.live_volt_uv = uv;
+            }
+        } else if let Some(vp) = f.vbios_volt_pwm {
+            if let Some(uv) = vp.live_volt_uv(&rd) {
                 f.live_volt_uv = uv;
             }
         }
@@ -2578,10 +2632,12 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_mem_util_pct = mem_pct.min(100);
             f.live_gpu_util_pct
         } else {
-            let gr_st = rd(0x40_0700);
-            let eng_st = rd(0x00_2640);
-            let busy = ((gr_st >> 20) != 0xbad && gr_st != 0)
-                || ((eng_st >> 20) != 0xbad && (eng_st & 0x8000_0000) != 0);
+            let busy = nv_rs_core::gpu::thermal_power::gr_fallback_busy(
+                rd(0x00_0200),
+                rd(0x40_9b00),
+                rd(0x40_0700),
+                rd(0x00_2640),
+            );
             let sample = if busy { 100u32 } else { 0u32 };
             let u = (f.live_gpu_util_pct + sample) / 2;
             f.live_gpu_util_pct = u;
@@ -2713,6 +2769,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
                 facts.vbios_ecc_capable =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
+                facts.vbios_volt_pwm =
+                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
             } else {
                 // Keep BAR0 P0 clock and ECC facts when `read_prom_bios_version(&rd)` fails
                 // (their BIT tokens do not require the `0x42` version token) unless the ACPI
@@ -2786,6 +2844,33 @@ pub(crate) unsafe fn activate_legacy_runtime(
                             facts.vbios_clocks,
                             boost,
                         );
+                        let acpi_volt =
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(|addr| {
+                                acpi_cache.read32(addr, acpi_fetch)
+                            });
+                        let acpi_volt = if acpi_cache.take_read_failure() {
+                            None
+                        } else {
+                            acpi_volt
+                        };
+                        facts.vbios_volt_pwm = acpi_volt.or_else(|| {
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd)
+                        });
+                        let acpi_oc = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_factory_oc(
+                            |addr| acpi_cache.read32(addr, acpi_fetch),
+                        );
+                        let acpi_oc = if acpi_cache.take_read_failure() {
+                            None
+                        } else {
+                            acpi_oc
+                        };
+                        let factory_oc = acpi_oc.or_else(|| {
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_factory_oc(&rd)
+                        });
+                        facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::with_factory_oc(
+                            facts.vbios_clocks,
+                            factory_oc,
+                        );
                         acpi_ok = true;
                     }
                 }
@@ -2794,6 +2879,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
                     facts.vbios_ecc_capable =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
+                    facts.vbios_volt_pwm =
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
                 }
             }
             if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
@@ -2827,6 +2914,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     .and_then(|(low, high)| gp100_pdi_from_fuses(low, high));
             }
             refresh_live_fb_geometry(facts, &rd);
+            refresh_live_pcie_link_caps(facts, pci);
             populate_live_inforom(pci, &mut facts.props);
             legacy_uuid = facts.uuid;
             legacy_pci_dev_id = facts.pci_device_id;
@@ -4926,8 +5014,12 @@ fn rmapi_close_invalidates_fast_nonstall_snapshot_before_gsp_route_teardown() {
     crate::gsp_route::test_set_close_hook(None);
 
     assert_eq!(freed, 1);
-    assert_eq!(HOOK_BEFORE_MUTATION_COUNT.load(Ordering::Relaxed), 1);
-    assert_eq!(HOOK_AFTER_ACTION_CLEAR_COUNT.load(Ordering::Relaxed), 1);
+    // A failed firmware free may be retried during close. The hook checks the
+    // snapshot and interrupt behavior on every attempt, not just the first.
+    let before = HOOK_BEFORE_MUTATION_COUNT.load(Ordering::Relaxed);
+    let after = HOOK_AFTER_ACTION_CLEAR_COUNT.load(Ordering::Relaxed);
+    assert!(before >= 1);
+    assert_eq!(after, before);
     assert!(!crate::gsp_route::test_has_nonstall_action(
         CLIENT_CLOSING,
         SUB_CLOSING,
@@ -6945,13 +7037,31 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32) -> i3
 pub extern "C" fn nv_rs_rmapi_attach_register_count() -> u32 {
     ATTACH_REGISTERS.len() as u32
 }
-/// BAR0 offset of attach register `index`, or `u32::MAX`.
+/// BAR0 offset of attach register `index` of the GPU behind `minor`
+/// (`Node::gpu_attach_register`: the temperature entry is the chip's sensor), or `u32::MAX`.
+/// `*optional` (when not null) is whether a failed read of it may be passed on as all ones
+/// (`node::attach_register_optional`) instead of leaving the snapshot unpublished.
+///
+/// # Safety
+/// As for `nv_rs_rmapi_gpu_open`; `optional` is null or writable.
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_rmapi_attach_register(index: u32) -> u32 {
-    ATTACH_REGISTERS
-        .get(index as usize)
-        .copied()
-        .unwrap_or(u32::MAX)
+pub unsafe extern "C" fn nv_rs_rmapi_attach_register(
+    node: *mut Node,
+    minor: u32,
+    index: u32,
+    optional: *mut bool,
+) -> u32 {
+    unsafe {
+        if !optional.is_null() {
+            optional.write(node::attach_register_optional(index as usize));
+        }
+        if !valid(node) {
+            return u32::MAX;
+        }
+        (&*node)
+            .gpu_attach_register(minor, index as usize)
+            .unwrap_or(u32::MAX)
+    }
 }
 
 /// Whether the attach registers of the GPU behind `minor` are still to be read.

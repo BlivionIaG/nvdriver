@@ -1061,6 +1061,48 @@ static void test_cold_bringup(struct platform_device *pdev, struct clk *c_gpu,
         pdev->rst_gpu = saved_rst;
     }
 
+    /* Genpd-only level-3 re-probe checks retained DMA before binding BAR2 so a
+     * refused probe cannot write or retain a fresh BAR2 instance block. */
+    {
+        struct generic_pm_domain dummy_genpd = { 0 };
+        struct reset_control *saved_rst = pdev->rst_gpu;
+        int dev_refs_base = pdev->dev.mock_dev_refs;
+
+        pdev->rst_gpu = NULL;
+        pdev->dev.pm_domain = &dummy_genpd;
+        tegra_gv11b_bringup = 3U;
+        bringup_reset_mocks(pdev, true, true);
+        dummy_genpd.mock_poweroff_fail = true;
+        assert(nv_rs_platform_probe(pdev) == 0);
+        nv_rs_platform_remove(pdev);
+        assert(nv_rs_mock_recs_live == 3 && nv_rs_mock_module_refs == 4 &&
+               pdev->dev.mock_dev_refs == dev_refs_base + 4);
+        assert((bar0[NV_RS_PBUS_BAR2_BLOCK_OFF / 4] & NV_RS_PBUS_BAR2_BLOCK_MODE_BIT) == 0U);
+
+        nv_rs_mock_bringup.fb_calls = 0;
+        bar0[NV_RS_PBUS_BAR2_BLOCK_OFF / 4] = 0U;
+        assert(nv_rs_platform_probe(pdev) == -EBUSY);
+        assert(bar0[NV_RS_PBUS_BAR2_BLOCK_OFF / 4] == 0U);
+        assert(nv_rs_mock_recs_live == 3 && nv_rs_mock_module_refs == 4 &&
+               pdev->dev.mock_dev_refs == dev_refs_base + 4);
+        assert(nv_rs_mock_bringup.fb_calls == 0);
+
+        dummy_genpd.mock_poweroff_fail = false;
+        nv_rs_mock_fire_genpd_off(&dummy_genpd);
+        assert(nv_rs_mock_recs_live == 0 && nv_rs_mock_pd_devs_live == 0 &&
+               nv_rs_mock_module_refs == 0 && pdev->dev.mock_dev_refs == dev_refs_base);
+
+        assert(nv_rs_platform_probe(pdev) == 0);
+        assert((bar0[NV_RS_PBUS_BAR2_BLOCK_OFF / 4] & NV_RS_PBUS_BAR2_BLOCK_MODE_BIT) != 0U);
+        nv_rs_platform_remove(pdev);
+        assert(nv_rs_mock_recs_live == 0 && nv_rs_mock_pd_devs_live == 0 &&
+               nv_rs_mock_module_refs == 0 && pdev->dev.mock_dev_refs == dev_refs_base);
+        assert(pdev->dev.mock_dma_allocs == pdev->dev.mock_dma_frees);
+
+        pdev->dev.pm_domain = NULL;
+        pdev->rst_gpu = saved_rst;
+    }
+
     /* Mock DMA pool rejects frees whose size mismatches the recorded allocation size. */
     {
         dma_addr_t dma = 0;

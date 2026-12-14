@@ -2990,11 +2990,6 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
         if (err < 0)
             goto fail_bringup;
     }
-    if (tegra_gv11b_bringup >= 2U) {
-        err = nv_rs_platform_bind_bar2(g);
-        if (err < 0)
-            goto fail_bringup;
-    }
     if (tegra_gv11b_bringup >= 3U) {
         if (nv_rs_platform_has_retained_reset(dev)) {
             dev_err(dev,
@@ -3003,6 +2998,13 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
             err = -EBUSY;
             goto fail_bringup;
         }
+    }
+    if (tegra_gv11b_bringup >= 2U) {
+        err = nv_rs_platform_bind_bar2(g);
+        if (err < 0)
+            goto fail_bringup;
+    }
+    if (tegra_gv11b_bringup >= 3U) {
         err = nv_rs_platform_fb_bringup(g);
         if (err < 0)
             goto fail_bringup;

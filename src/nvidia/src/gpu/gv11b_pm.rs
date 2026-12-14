@@ -236,6 +236,11 @@ pub enum PmState {
     },
     /// Deterministic fatal configuration/input error; terminal state.
     Failed(Fault),
+    /// Episode ID counter (`u64::MAX`) was exhausted before a nonzero reset ID
+    /// could be minted; terminal state. `pin_dma` records whether DMA buffers
+    /// must stay pinned until a platform reset or partition power removal
+    /// completes during teardown.
+    IdExhausted { fault: Fault, pin_dma: bool },
 }
 
 /// Inputs to the state machine.
@@ -311,7 +316,7 @@ pub enum PmEvent {
     PowerCycleAborted(u64),
     /// The platform reset the GPU partition for the episode identified by the
     /// ID: the `op_id` of a pending `PowerOff`/`PowerCycle`, or the `reset_id`
-    /// of `Pinned`/`Exhausted`. A stale, duplicate, or exhausted (`0`) ID is
+    /// of `Pinned`/`Exhausted`. A stale, duplicate, or zero (`0`) ID is
     /// rejected.
     ///
     /// Delivery order with `PowerOffFailed`: for a pending power operation the
@@ -418,6 +423,17 @@ pub enum PmAction {
     EscalateReset { reset_id: u64, fatal: Option<Fault> },
     /// Give up; report the fault (no DMA pin obligation). Terminal.
     Abort(Fault),
+    /// Episode ID counter (`u64::MAX`) was exhausted before a nonzero reset ID
+    /// could be minted; no further transitions or `PlatformResetDone`
+    /// acknowledgements are possible. Terminal.
+    ///
+    /// The executor must establish/maintain the work-submission barrier, report
+    /// `fault`, and tear down the device instance:
+    /// - When `pin_dma` is `true`, keep DMA buffers pinned until a platform reset
+    ///   or partition power removal completes before freeing them during teardown.
+    /// - When `pin_dma` is `false`, release DMA buffers normally after quiescence
+    ///   during teardown.
+    IdExhausted { fault: Fault, pin_dma: bool },
 }
 
 /// Rejected event: not valid in the current state.
@@ -751,7 +767,16 @@ impl Gv11bPm {
     ) -> PmAction {
         match (pending_pin, pending_fatal) {
             (Some(pin), Some(fatal)) => {
-                let reset_id = self.alloc_id().unwrap_or(0);
+                let Some(reset_id) = self.alloc_id() else {
+                    self.state = PmState::IdExhausted {
+                        fault: fatal,
+                        pin_dma: true,
+                    };
+                    return PmAction::IdExhausted {
+                        fault: fatal,
+                        pin_dma: true,
+                    };
+                };
                 self.state = PmState::Pinned {
                     fault: pin,
                     reset_id,
@@ -763,7 +788,16 @@ impl Gv11bPm {
                 }
             }
             (Some(pin), None) => {
-                let reset_id = self.alloc_id().unwrap_or(0);
+                let Some(reset_id) = self.alloc_id() else {
+                    self.state = PmState::IdExhausted {
+                        fault: pin,
+                        pin_dma: true,
+                    };
+                    return PmAction::IdExhausted {
+                        fault: pin,
+                        pin_dma: true,
+                    };
+                };
                 self.state = PmState::Pinned {
                     fault: pin,
                     reset_id,
@@ -822,7 +856,16 @@ impl Gv11bPm {
                         return PmAction::PowerCycle(op_id);
                     }
                 }
-                let reset_id = self.alloc_id().unwrap_or(0);
+                let Some(reset_id) = self.alloc_id() else {
+                    self.state = PmState::IdExhausted {
+                        fault,
+                        pin_dma: false,
+                    };
+                    return PmAction::IdExhausted {
+                        fault,
+                        pin_dma: false,
+                    };
+                };
                 self.state = PmState::Exhausted {
                     fault,
                     reset_id,
@@ -2571,9 +2614,18 @@ mod tests {
 
     #[test]
     fn episode_id_exhaustion_never_wraps_or_accepts_zero_reset() {
-        // u64::MAX is minted once for Railgate, then subsequent Railgate fails
-        // cleanly and an unquiesced fault enters Pinned { reset_id: 0, .. }
-        // rejecting both PlatformResetDone(0) and PlatformResetDone(1).
+        let quiesced_fatal = Fault::Bringup {
+            err: BringupError::UnalignedWpr,
+            quiesced: true,
+        };
+        let unquiesced_fatal = Fault::Bringup {
+            err: BringupError::UnalignedWpr,
+            quiesced: false,
+        };
+
+        // 1. u64::MAX is minted once for Railgate, then subsequent Railgate
+        // fails cleanly and a pin-only fault enters terminal IdExhausted { pin_dma: true }
+        // without minting reset_id 0.
         let mut pm = Gv11bPm::new(1);
         pm.next_id = Some(u64::MAX);
         boot(&mut pm);
@@ -2590,22 +2642,55 @@ mod tests {
 
         assert_eq!(
             pm.step(PmEvent::RuntimeFault(TIMEOUT_UNQUIESCED)),
-            Ok(PmAction::HoldPinned(0))
+            Ok(PmAction::IdExhausted {
+                fault: TIMEOUT_UNQUIESCED,
+                pin_dma: true,
+            })
         );
         assert_eq!(
             pm.state(),
-            PmState::Pinned {
+            PmState::IdExhausted {
                 fault: TIMEOUT_UNQUIESCED,
-                reset_id: 0,
-                fatal_after_reset: None,
+                pin_dma: true,
             }
         );
         assert!(pm.step(PmEvent::PlatformResetDone(0)).is_err());
         assert!(pm.step(PmEvent::PlatformResetDone(1)).is_err());
         assert!(pm.step(PmEvent::PlatformResetDone(u64::MAX)).is_err());
+        assert!(pm.step(PmEvent::RuntimeFault(quiesced_fatal)).is_err());
         assert!(pm.step(PmEvent::PowerOn).is_err());
 
-        // Exhausted counter also prevents minting a wrapped PowerCycle op_id.
+        // 2. Unquiesced fatal fault (pin + fatal) after u64::MAX exhaustion
+        // enters IdExhausted { fault: unquiesced_fatal, pin_dma: true }.
+        let mut pm = Gv11bPm::new(1);
+        pm.next_id = Some(u64::MAX);
+        boot(&mut pm);
+        assert_eq!(
+            pm.step(PmEvent::RuntimeFault(TIMEOUT)),
+            Ok(PmAction::PowerCycle(u64::MAX))
+        );
+        assert_eq!(pm.next_id, None);
+        assert_eq!(pm.step(PmEvent::PowerOffDone(u64::MAX)), Ok(PmAction::None));
+        boot(&mut pm);
+        assert_eq!(
+            pm.step(PmEvent::RuntimeFault(unquiesced_fatal)),
+            Ok(PmAction::IdExhausted {
+                fault: unquiesced_fatal,
+                pin_dma: true,
+            })
+        );
+        assert_eq!(
+            pm.state(),
+            PmState::IdExhausted {
+                fault: unquiesced_fatal,
+                pin_dma: true,
+            }
+        );
+        assert!(pm.step(PmEvent::PlatformResetDone(0)).is_err());
+        assert!(pm.step(PmEvent::RuntimeFault(quiesced_fatal)).is_err());
+
+        // 3. Exhausted counter on replay fault enters IdExhausted { pin_dma: false }
+        // and prevents minting reset_id 0 or wrapped PowerCycle op_id.
         let mut pm = Gv11bPm::new(2);
         pm.next_id = Some(u64::MAX);
         boot(&mut pm);
@@ -2618,20 +2703,21 @@ mod tests {
         boot(&mut pm);
         assert_eq!(
             pm.step(PmEvent::RuntimeFault(TIMEOUT)),
-            Ok(PmAction::ResetRequired {
+            Ok(PmAction::IdExhausted {
                 fault: TIMEOUT,
-                reset_id: 0,
+                pin_dma: false,
             })
         );
         assert_eq!(
             pm.state(),
-            PmState::Exhausted {
+            PmState::IdExhausted {
                 fault: TIMEOUT,
-                reset_id: 0,
-                fatal_after_reset: None,
+                pin_dma: false,
             }
         );
         assert!(pm.step(PmEvent::PlatformResetDone(0)).is_err());
         assert!(pm.step(PmEvent::PlatformResetDone(1)).is_err());
+        assert!(pm.step(PmEvent::RuntimeFault(TIMEOUT_UNQUIESCED)).is_err());
+        assert!(pm.step(PmEvent::PowerOn).is_err());
     }
 }

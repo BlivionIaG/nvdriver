@@ -261,6 +261,13 @@ struct generic_pm_domain {
     unsigned int attached_devs;
 };
 static int nv_rs_mock_pd_devs_live;
+struct completion { bool done; };
+#define DECLARE_COMPLETION_ONSTACK(name) struct completion name = { false }
+static inline void complete(struct completion *c) { if (c) c->done = true; }
+static bool nv_rs_mock_defer_pd_dev_release;
+static struct device *nv_rs_mock_deferred_release_dev;
+static int nv_rs_mock_deferred_release_runs;
+static int nv_rs_mock_release_mod_refs_seen;
 static inline struct generic_pm_domain *pd_to_genpd(void *pd)
 {
     return (struct generic_pm_domain *)pd;
@@ -305,8 +312,27 @@ static inline void put_device(struct device *dev)
         return;
     if (dev->mock_dev_refs > 0)
         dev->mock_dev_refs--;
-    if (dev->release && dev->mock_refcount > 0 && --dev->mock_refcount == 0)
-        dev->release(dev);
+    if (dev->release && dev->mock_refcount > 0 && --dev->mock_refcount == 0) {
+        if (nv_rs_mock_defer_pd_dev_release && !nv_rs_mock_deferred_release_dev)
+            nv_rs_mock_deferred_release_dev = dev;
+        else
+            dev->release(dev);
+    }
+}
+static inline void wait_for_completion(struct completion *c)
+{
+    if (!c)
+        return;
+    while (!c->done && nv_rs_mock_deferred_release_dev) {
+        struct device *d = nv_rs_mock_deferred_release_dev;
+
+        nv_rs_mock_deferred_release_dev = NULL;
+        nv_rs_mock_release_mod_refs_seen = nv_rs_mock_module_refs;
+        nv_rs_mock_deferred_release_runs++;
+        d->release(d);
+    }
+    if (!c->done)
+        abort();
 }
 static inline void device_unregister(struct device *dev)
 {
@@ -1067,6 +1093,7 @@ static int nv_rs_gv11b_dvfs_hwmon_sample(u32 gpc_khz, u32 power_cap_mw,
 #else
 #include <linux/atomic.h>
 #include <linux/clk.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
@@ -1268,6 +1295,13 @@ struct nv_rs_platform_gpu {
     bool removed;
 };
 
+#if defined(CONFIG_PM_GENERIC_DOMAINS) || defined(NV_RS_PLATFORM_HOST_FIXTURE)
+struct nv_rs_genpd_pd_dev {
+    struct device dev;
+    struct completion *released;
+};
+#endif
+
 #ifdef NV_RS_PLATFORM_HOST_FIXTURE
 static struct nv_rs_platform_gpu nv_rs_mock_gpu_slot;
 static bool nv_rs_mock_gpu_in_use;
@@ -1280,12 +1314,12 @@ static struct nv_rs_genpd_watch nv_rs_mock_watch_pool[NV_RS_MOCK_WATCH_POOL];
 static bool nv_rs_mock_watch_used[NV_RS_MOCK_WATCH_POOL];
 static int nv_rs_mock_watches_live;
 #define NV_RS_MOCK_PD_DEV_POOL 8U
-static struct device nv_rs_mock_pd_dev_pool[NV_RS_MOCK_PD_DEV_POOL];
+static struct nv_rs_genpd_pd_dev nv_rs_mock_pd_dev_pool[NV_RS_MOCK_PD_DEV_POOL];
 static bool nv_rs_mock_pd_dev_used[NV_RS_MOCK_PD_DEV_POOL];
 _Static_assert(sizeof(struct nv_rs_genpd_watch) != sizeof(struct nv_rs_retained_inst) &&
-               sizeof(struct device) != sizeof(struct nv_rs_retained_inst) &&
-               sizeof(struct device) != sizeof(struct nv_rs_genpd_watch) &&
-               sizeof(struct nv_rs_platform_gpu) != sizeof(struct device) &&
+               sizeof(struct nv_rs_genpd_pd_dev) != sizeof(struct nv_rs_retained_inst) &&
+               sizeof(struct nv_rs_genpd_pd_dev) != sizeof(struct nv_rs_genpd_watch) &&
+               sizeof(struct nv_rs_platform_gpu) != sizeof(struct nv_rs_genpd_pd_dev) &&
                sizeof(struct nv_rs_platform_gpu) != sizeof(struct nv_rs_genpd_watch) &&
                sizeof(struct nv_rs_platform_gpu) != sizeof(struct nv_rs_retained_inst),
                "host fixture pool allocator distinguishes structs by size");
@@ -1316,7 +1350,7 @@ static void *nv_rs_mock_alloc(size_t sz)
         }
         return NULL;
     }
-    if (sz == sizeof(struct device)) {
+    if (sz == sizeof(struct nv_rs_genpd_pd_dev)) {
         for (i = 0; i < NV_RS_MOCK_PD_DEV_POOL; i++) {
             if (!nv_rs_mock_pd_dev_used[i]) {
                 memset(&nv_rs_mock_pd_dev_pool[i], 0, sizeof(nv_rs_mock_pd_dev_pool[i]));
@@ -1519,6 +1553,7 @@ static void nv_rs_platform_reclaim_retained_for(struct device *dev, bool force_s
 }
 
 static void nv_rs_platform_free_bringup_dma(struct nv_rs_platform_gpu *g, bool stop_confirmed);
+static void nv_rs_genpd_pd_dev_destroy(struct device *pd_dev, bool added);
 
 static bool nv_rs_platform_genpd_watch_teardown_locked(struct nv_rs_genpd_watch *w)
 {
@@ -1547,7 +1582,7 @@ static bool nv_rs_platform_genpd_watch_teardown_locked(struct nv_rs_genpd_watch 
                 return false;
             }
             pm_runtime_disable(w->pd_dev);
-            device_unregister(w->pd_dev);
+            nv_rs_genpd_pd_dev_destroy(w->pd_dev, true);
             w->pd_dev = NULL;
             w->pd_attached = false;
         }
@@ -1563,7 +1598,25 @@ static atomic_t nv_rs_genpd_watch_seq;
 
 static void nv_rs_genpd_pd_dev_release(struct device *dev)
 {
-    kfree(dev);
+    struct nv_rs_genpd_pd_dev *pd = container_of(dev, struct nv_rs_genpd_pd_dev, dev);
+    struct completion *done = pd->released;
+
+    kfree(pd);
+    if (done)
+        complete(done);
+}
+
+static void nv_rs_genpd_pd_dev_destroy(struct device *pd_dev, bool added)
+{
+    struct nv_rs_genpd_pd_dev *pd = container_of(pd_dev, struct nv_rs_genpd_pd_dev, dev);
+    DECLARE_COMPLETION_ONSTACK(released);
+
+    pd->released = &released;
+    if (added)
+        device_unregister(pd_dev);
+    else
+        put_device(pd_dev);
+    wait_for_completion(&released);
 }
 
 static int nv_rs_platform_genpd_notify(struct notifier_block *nb, unsigned long action, void *data)
@@ -1671,27 +1724,30 @@ static int nv_rs_platform_genpd_watch_attach(struct nv_rs_platform_gpu *g)
         }
         w->nb_registered = true;
     } else {
+        struct nv_rs_genpd_pd_dev *pd;
+
         atomic_set(&w->domain_off, 0);
         w->retained_off_seq = atomic64_read(&w->off_seq);
-        pd_dev = kzalloc(sizeof(*pd_dev), GFP_KERNEL);
-        if (!pd_dev) {
+        pd = kzalloc(sizeof(*pd), GFP_KERNEL);
+        if (!pd) {
             atomic_set(&w->bound, 0);
             mutex_unlock(&nv_rs_genpd_watch_lock);
             return -ENOMEM;
         }
+        pd_dev = &pd->dev;
         device_initialize(pd_dev);
         pd_dev->release = nv_rs_genpd_pd_dev_release;
         err = dev_set_name(pd_dev, "nv_rs_genpd_%u",
                            (unsigned int)atomic_inc_return(&nv_rs_genpd_watch_seq));
         if (err < 0) {
-            put_device(pd_dev);
+            nv_rs_genpd_pd_dev_destroy(pd_dev, false);
             atomic_set(&w->bound, 0);
             mutex_unlock(&nv_rs_genpd_watch_lock);
             return err;
         }
         err = device_add(pd_dev);
         if (err < 0) {
-            put_device(pd_dev);
+            nv_rs_genpd_pd_dev_destroy(pd_dev, false);
             atomic_set(&w->bound, 0);
             mutex_unlock(&nv_rs_genpd_watch_lock);
             return err;
@@ -1700,16 +1756,16 @@ static int nv_rs_platform_genpd_watch_attach(struct nv_rs_platform_gpu *g)
         pm_runtime_enable(pd_dev);
         if (!try_module_get(THIS_MODULE)) {
             pm_runtime_disable(pd_dev);
-            device_unregister(pd_dev);
+            nv_rs_genpd_pd_dev_destroy(pd_dev, true);
             atomic_set(&w->bound, 0);
             mutex_unlock(&nv_rs_genpd_watch_lock);
             return -ENODEV;
         }
         err = pm_genpd_add_device(pd_to_genpd(dev->pm_domain), pd_dev);
         if (err != 0) {
-            module_put(THIS_MODULE);
             pm_runtime_disable(pd_dev);
-            device_unregister(pd_dev);
+            nv_rs_genpd_pd_dev_destroy(pd_dev, true);
+            module_put(THIS_MODULE);
             atomic_set(&w->bound, 0);
             mutex_unlock(&nv_rs_genpd_watch_lock);
             return err;

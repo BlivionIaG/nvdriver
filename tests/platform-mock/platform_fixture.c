@@ -765,6 +765,37 @@ static void test_cold_bringup(struct platform_device *pdev, struct clk *c_gpu,
                nv_rs_mock_module_refs == 0 && pdev->dev.mock_dev_refs == dev_refs_base);
         assert(nv_rs_platform_driver_register() == 0);
 
+        /* Deferred pd_dev->release (CONFIG_DEBUG_KOBJECT_RELEASE model) must finish
+         * before module_put(THIS_MODULE) on both teardown and setup-failure paths. */
+        nv_rs_mock_defer_pd_dev_release = true;
+        nv_rs_mock_deferred_release_dev = NULL;
+        nv_rs_mock_deferred_release_runs = 0;
+        nv_rs_mock_release_mod_refs_seen = 0;
+        tegra_gv11b_bringup = 5U;
+        bringup_reset_mocks(pdev, true, true);
+        dummy_genpd.mock_poweroff_fail = true;
+        assert(nv_rs_platform_probe(pdev) == 0);
+        nv_rs_platform_remove(pdev);
+        pdev->dev.pm_domain = NULL;
+        dummy_genpd.mock_poweroff_fail = false;
+        nv_rs_mock_fire_genpd_off(&dummy_genpd);
+        assert(nv_rs_mock_deferred_release_runs == 1 && nv_rs_mock_release_mod_refs_seen > 0);
+        assert(nv_rs_mock_deferred_release_dev == NULL && nv_rs_mock_pd_devs_live == 0);
+        assert(nv_rs_mock_recs_live == 0 && nv_rs_mock_module_refs == 0 &&
+               pdev->dev.mock_dev_refs == dev_refs_base);
+
+        pdev->dev.pm_domain = &dummy_genpd;
+        tegra_gv11b_bringup = 3U;
+        nv_rs_mock_deferred_release_runs = 0;
+        nv_rs_mock_release_mod_refs_seen = 0;
+        dummy_genpd.mock_add_device_fail = -ENODEV;
+        assert(nv_rs_platform_probe(pdev) == -ENODEV);
+        dummy_genpd.mock_add_device_fail = 0;
+        assert(nv_rs_mock_deferred_release_runs == 1 && nv_rs_mock_release_mod_refs_seen > 0);
+        assert(nv_rs_mock_deferred_release_dev == NULL && nv_rs_mock_pd_devs_live == 0);
+        assert(nv_rs_mock_module_refs == 0 && pdev->dev.mock_dev_refs == dev_refs_base);
+        nv_rs_mock_defer_pd_dev_release = false;
+
         /* Direct-reset overlap gate: retained DMA blocks bringup >= 3 while reset fails,
          * and fresh bringup=5 reclaims & succeeds once reset assertion works. */
         pdev->dev.pm_domain = NULL;
